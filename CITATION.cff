@@ -1,0 +1,19 @@
+cff-version: 1.2.0
+message: "If you use this software, please cite it as below."
+title: "Personal Graph Neural Retrieval (PGNR)"
+version: 0.6.0
+date-released: 2027-01-01
+license: MIT
+authors:
+  - name: "Li Jing (JING)"
+abstract: >-
+  Graph-propagation retrieval over a personal Markdown knowledge base:
+  heterogeneous typed graph, seed-recall expansion, pseudo-relevance
+  feedback, personalised PageRank and APPNP-style propagation, and a learned
+  linear reranker evaluated under a held-out fact-edge protocol.
+keywords:
+  - graph neural network
+  - retrieval
+  - knowledge base
+  - personalised pagerank
+  - appnp
