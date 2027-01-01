@@ -1,0 +1,317 @@
+"""Auto-discovery and onboarding: the agent finds its person's material.
+
+This is the heart of the skill.  When an agent installs PGNR it should not
+wait for the person to hand it file paths.  It should:
+
+1. **Discover** — scan the places agents actually keep things (their own
+   workspace, memory files, skill folders, notes, exported conversations)
+   and inventory what exists: how many documents, how big, what kind.
+2. **Ask** — show the person the inventory and get consent.  Discovery reads
+   directory listings and file sizes only; nothing is ingested, indexed or
+   sent anywhere before consent.  Secret-looking files (.env, keys,
+   credentials) are excluded by name and never opened.
+3. **Ingest + train** — everything consented goes into the graph, retrieval
+   weights are searched on the person's own corpus, and a smoke query
+   verifies the brain can actually answer.
+4. **Report** — maturity score, what was learned, what would help next.
+
+``discover()`` is read-only.  ``onboard()`` is the only function that builds
+state, and it takes an explicit source list — the CLI requires ``--yes`` or
+an interactive confirmation before calling it.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from .personal import PersonalBrain
+
+_DOC_SUFFIXES = {".md", ".txt", ".jsonl", ".json"}
+_SKIP_DIRS = {".git", "__pycache__", "node_modules", ".venv", "venv",
+              "site-packages", ".cache", "dist", "build", ".next"}
+_SENSITIVE = re.compile(
+    r"(\.env|secret|credential|password|passwd|api[_-]?key|token|"
+    r"\.pem$|\.key$|id_rsa|id_ed25519|\.p12$|wallet|seed[_-]?phrase)",
+    re.I)
+
+# Well-known agent layouts.  (relative path, kind, label)
+_KNOWN_LAYOUTS: list[tuple[str, str, str]] = [
+    # OpenClaw-style workspaces
+    (".openclaw/workspace", "workspace", "OpenClaw workspace (memory + skills + notes)"),
+    # Claude Code
+    (".claude/projects", "conversations", "Claude Code project memory"),
+    ("CLAUDE.md", "memory", "Claude project instructions"),
+    (".claude/CLAUDE.md", "memory", "Claude user instructions"),
+    # Codex / generic AGENTS.md
+    ("AGENTS.md", "memory", "Agent instructions (AGENTS.md)"),
+    (".codex", "workspace", "Codex home"),
+    # Cursor rules
+    (".cursor/rules", "skills", "Cursor rules"),
+    # Generic personal knowledge layouts
+    ("MEMORY.md", "memory", "Long-term memory file"),
+    ("memory", "memory", "Memory folder"),
+    ("skills", "skills", "Skills folder"),
+    ("notes", "notes", "Notes"),
+    ("knowledge", "notes", "Knowledge base"),
+    ("docs", "notes", "Documents"),
+    ("journal", "notes", "Journal"),
+    ("conversations.json", "conversations", "Chat export (conversations.json)"),
+    ("chatgpt-export", "conversations", "ChatGPT export"),
+]
+
+
+@dataclass
+class Candidate:
+    path: str
+    kind: str            # memory | skills | notes | conversations | workspace
+    label: str
+    documents: int = 0
+    bytes: int = 0
+    sensitive_excluded: int = 0
+    confidence: str = "known-layout"   # known-layout | scanned
+    breakdown: dict = field(default_factory=dict)
+
+    def to_dict(self) -> dict:
+        return {**self.__dict__, "megabytes": round(self.bytes / 1e6, 2)}
+
+
+def _inventory(path: Path) -> tuple[int, int, int, dict]:
+    """Count documents/bytes under *path* without reading file contents."""
+    docs = size = sensitive = 0
+    breakdown: dict[str, int] = {}
+    if path.is_file():
+        if _SENSITIVE.search(path.name):
+            return 0, 0, 1, breakdown
+        ok = path.suffix.lower() in _DOC_SUFFIXES
+        return (1, path.stat().st_size, 0, breakdown) if ok else (0, 0, 0, breakdown)
+    for dirpath, dirnames, filenames in os.walk(path):
+        dirnames[:] = [d for d in dirnames if d not in _SKIP_DIRS and not d.startswith(".")]
+        for name in filenames:
+            if _SENSITIVE.search(name):
+                sensitive += 1
+                continue
+            if Path(name).suffix.lower() in _DOC_SUFFIXES:
+                docs += 1
+                rel = (Path(dirpath) / name).relative_to(path)
+                top = rel.parts[0] if len(rel.parts) > 1 else "(root files)"
+                breakdown[top] = breakdown.get(top, 0) + 1
+                try:
+                    size += (Path(dirpath) / name).stat().st_size
+                except OSError:
+                    pass
+    return docs, size, sensitive, breakdown
+
+
+def discover(roots: list[str | Path] | None = None, *, max_depth: int = 3,
+             deep: bool = False) -> dict:
+    """Inventory candidate sources under *roots* (default: cwd + home).
+
+    Read-only: directory listings and file sizes.  Returns candidates sorted
+    by kind then size, with totals, so the agent can show the person exactly
+    what it found and ask before ingesting anything.
+    """
+    if roots is None:
+        roots = [Path.cwd(), Path.home()]
+    seen: set[str] = set()
+    candidates: list[Candidate] = []
+
+    def consider(path: Path, kind: str, label: str, confidence: str) -> None:
+        resolved = str(path.expanduser())
+        # A parent candidate already covers its children; skip duplicates and
+        # anything already inside an accepted candidate.
+        if resolved in seen or any(resolved.startswith(s + os.sep) for s in seen):
+            return
+        if any(s.startswith(resolved + os.sep) for s in seen):
+            return  # specific children already accepted; parent would duplicate
+        if not path.exists():
+            return
+        docs, size, sensitive, breakdown = _inventory(path)
+        if docs == 0:
+            return
+        seen.add(resolved)
+        candidates.append(Candidate(resolved, kind, label, docs, size, sensitive, confidence, breakdown))
+
+    for root in roots:
+        root = Path(root).expanduser()
+        if not root.exists():
+            continue
+        for rel, kind, label in _KNOWN_LAYOUTS:
+            consider(root / rel, kind, label, "known-layout")
+        # Obsidian vaults anywhere shallow under the root.
+        if root.is_dir():
+            for dirpath, dirnames, _ in os.walk(root):
+                depth = len(Path(dirpath).relative_to(root).parts)
+                if depth > max_depth:
+                    dirnames[:] = []
+                    continue
+                dirnames[:] = [d for d in dirnames
+                               if d not in _SKIP_DIRS and not d.startswith(".")]
+                if (Path(dirpath) / ".obsidian").is_dir():
+                    consider(Path(dirpath), "notes", "Obsidian vault", "scanned")
+                    dirnames[:] = []
+
+    if deep:
+        # Opt-in deeper look: read headings/first lines only, to classify
+        # topics and freshness before the person decides.  Still local,
+        # still nothing ingested.
+        for candidate in candidates:
+            candidate.__dict__["deep"] = _deep_scan(Path(candidate.path))
+    order = {"memory": 0, "skills": 1, "notes": 2, "conversations": 3, "workspace": 4}
+    candidates.sort(key=lambda c: (order.get(c.kind, 9), -c.documents))
+    return {
+        "candidates": [c.to_dict() for c in candidates],
+        "total_documents": sum(c.documents for c in candidates),
+        "total_megabytes": round(sum(c.bytes for c in candidates) / 1e6, 2),
+        "sensitive_files_excluded": sum(c.sensitive_excluded for c in candidates),
+        "recommendation": _recommend(candidates),
+        "estimated_train_seconds": round(2 + sum(c.documents for c in candidates) * 0.05, 1),
+        "note": "Discovery is read-only. Nothing is ingested until the person "
+                "consents to specific sources. Secret-looking files are "
+                "excluded by name and never opened.",
+    }
+
+
+def bundled_seed_skills() -> Path | None:
+    """Starter skills shipped with the package, so a fresh install can train.
+
+    Without seed material, a new agent has nothing to learn from until the
+    person feeds it.  The seed skills are distilled, original write-ups of
+    the methods this project was built with; the person's own material
+    outranks them through explicit memory and feedback.
+    """
+    candidates = [Path(__file__).resolve().parent / "seed-skills",
+                  Path(__file__).resolve().parents[2] / "seed-skills"]
+    for candidate in candidates:
+        if candidate.is_dir():
+            return candidate
+    return None
+
+
+def onboard(sources: list[str | Path], state_dir: str | Path = ".pgnr", *,
+            train_rounds: int = 60, include_seed: bool = True, log=print) -> dict:
+    """Ingest consented sources, build the graph, train, and verify.
+
+    Training here means: build the heterogeneous graph over everything,
+    search retrieval weights on the person's own corpus (held-out protocol),
+    and keep the winning configuration in the state directory.  If the corpus
+    has too few cross-references for held-out evaluation, onboarding still
+    completes with default weights and says so — the brain works from day
+    one and improves through feedback either way.
+    """
+    started = time.time()
+    sources = list(sources)
+    seed = bundled_seed_skills() if include_seed else None
+    if seed is not None and str(seed) not in [str(s) for s in sources]:
+        sources.append(seed)
+        log(f"including bundled seed skills: {seed}")
+    brain = PersonalBrain(sources, state_dir)
+    brain.record_consent([str(s) for s in sources], note="onboard")
+    stats = brain.retriever.graph_stats
+    log(f"ingested {stats['documents']} documents -> graph with "
+        f"{stats['nodes']} nodes, {stats['edges']} edges, "
+        f"{stats['fact_pairs_total']} cross-references")
+    trained = None
+    if stats["fact_pairs_total"] >= 10 and train_rounds > 0:
+        model = brain.train(rounds=train_rounds, log=log)
+        trained = {"test": model["test"], "protocol": model["protocol"],
+                   "rounds": model["rounds_run"]}
+    else:
+        log("too few cross-references for held-out weight search; "
+            "using default weights (feedback learning still active)")
+    # Smoke query: prove the brain can answer before declaring success.
+    profile = brain.profile()
+    probe = (profile["recent_topics"] or
+             [c["entity"] for c in profile["top_concepts"][:3]] or ["notes"])
+    smoke_query = " ".join(probe[:3])
+    smoke_hits = brain.rank(smoke_query, top_k=3)
+    config = {
+        "sources": brain.sources, "state_dir": str(Path(state_dir).expanduser()),
+        "onboarded_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+        "graph_stats": stats, "trained": trained,
+        "maturity": profile["maturity"],
+    }
+    config_path = Path(state_dir).expanduser() / "config.json"
+    config_path.parent.mkdir(parents=True, exist_ok=True)
+    config_path.write_text(json.dumps(config, ensure_ascii=False, indent=1),
+                           encoding="utf-8")
+    brain.save()
+    return {**config, "smoke_query": smoke_query, "smoke_hits": smoke_hits,
+            "elapsed_s": round(time.time() - started, 1),
+            "config_path": str(config_path)}
+
+
+def install_skill(target_dir: str | Path, *, sources: list[str] | None = None,
+                  state_dir: str = ".pgnr") -> dict:
+    """Install SKILL.md + MCP config into an agent's skill directory."""
+    target = Path(target_dir).expanduser()
+    target.mkdir(parents=True, exist_ok=True)
+    skill_src = Path(__file__).resolve().parents[2] / "SKILL.md"
+    if not skill_src.exists():  # pip-installed: packaged copy
+        skill_src = Path(__file__).resolve().parent / "SKILL.md"
+    skill_text = skill_src.read_text(encoding="utf-8") if skill_src.exists() else ""
+    (target / "SKILL.md").write_text(skill_text, encoding="utf-8")
+    mcp_config = {
+        "mcpServers": {
+            "pgnr-personal-brain": {
+                "command": "pgnr-mcp",
+                "env": {
+                    "PGNR_SOURCES": os.pathsep.join(sources or ["~/notes", "~/skills", "~/memory"]),
+                    "PGNR_STATE": state_dir,
+                },
+            }
+        }
+    }
+    (target / "mcp.json").write_text(json.dumps(mcp_config, indent=2), encoding="utf-8")
+    files = ["SKILL.md", "mcp.json"]
+    seed = bundled_seed_skills()
+    if seed is not None:
+        import shutil
+        shutil.copytree(seed, target / "seed-skills", dirs_exist_ok=True)
+        files.append("seed-skills/")
+    return {"installed_to": str(target), "files": files,
+            "next_step": "Restart the agent; on first activation it runs "
+                         "`pgnr discover`, shows you the inventory, and asks "
+                         "for consent before ingesting anything."}
+
+
+def _deep_scan(path: Path, *, sample: int = 40) -> dict:
+    """Headings, freshness and language mix from a bounded sample."""
+    import re as _re
+    from collections import Counter as _Counter
+    files = [path] if path.is_file() else [
+        p for p in path.rglob("*")
+        if p.is_file() and p.suffix.lower() in _DOC_SUFFIXES
+        and not _SENSITIVE.search(p.name)][:sample]
+    headings: _Counter = _Counter()
+    newest = 0.0
+    cjk = latin = 0
+    for file in files:
+        try:
+            newest = max(newest, file.stat().st_mtime)
+            head = file.read_text(encoding="utf-8", errors="ignore")[:2000]
+        except OSError:
+            continue
+        for h in _re.findall(r"^#{1,3}\s+(.+)$", head, _re.M):
+            headings[h.strip()[:60]] += 1
+        cjk += len(_re.findall(r"[\u4e00-\u9fff]", head))
+        latin += len(_re.findall(r"[A-Za-z]", head))
+    return {"sampled_files": len(files),
+            "top_headings": [h for h, _ in headings.most_common(8)],
+            "newest_mtime": newest,
+            "language_mix": {"cjk_chars": cjk, "latin_chars": latin}}
+
+
+def _recommend(candidates: list[Candidate]) -> str:
+    if not candidates:
+        return "No candidate sources found; ask the person where their notes, skills or memory live."
+    kinds = {c.kind for c in candidates}
+    missing = [k for k in ("memory", "skills", "notes") if k not in kinds]
+    base = "Ingest all candidates: memory, skills and notes together make the graph travel."
+    if missing:
+        base += f" Missing kinds ({', '.join(missing)}) can be added later; affinities survive rebuilds."
+    return base

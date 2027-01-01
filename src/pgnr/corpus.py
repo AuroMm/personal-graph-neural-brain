@@ -1,0 +1,103 @@
+"""Corpus loading and privacy-oriented text sanitisation.
+
+The open-source package never ships a private corpus.  Users point it at a
+directory of Markdown files that they own and are allowed to process.
+"""
+
+from __future__ import annotations
+
+import os
+import re
+from dataclasses import dataclass
+from pathlib import Path
+
+_SECRET_PATTERNS = [
+    re.compile(r"sk-[A-Za-z0-9_\-]{16,}"),
+    re.compile(r"(?i)(api[_-]?key|access[_-]?token|secret|password)\s*[:=]\s*\S+"),
+    re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?-----END [A-Z ]*PRIVATE KEY-----", re.S),
+    re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b"),
+]
+
+_SKIP_DIRS = {".git", "__pycache__", "node_modules", ".venv", "venv", "site-packages"}
+
+
+@dataclass(frozen=True)
+class Document:
+    """One Markdown document in a personal knowledge base."""
+
+    doc_id: str          # path relative to the corpus root, POSIX style
+    label: str           # first path component, or "root"
+    title: str
+    headings: tuple[str, ...]
+    text: str
+    mtime: float = 0.0
+
+    @property
+    def query_text(self) -> str:
+        """Title + early headings: the self-query used for evaluation."""
+        return " ".join([self.title, *self.headings[1:5]]).strip()
+
+    @property
+    def stem(self) -> str:
+        return Path(self.doc_id).stem.lower()
+
+
+def sanitise(text: str) -> str:
+    """Redact credential-looking strings before indexing.
+
+    This is defence in depth, not a substitute for reviewing a corpus before
+    publishing it.  See docs/PRIVACY.md.
+    """
+    for pattern in _SECRET_PATTERNS:
+        text = pattern.sub("[REDACTED]", text)
+    return text
+
+
+def load_markdown_corpus(root: str | Path, *, max_chars: int = 20_000) -> list[Document]:
+    """Load every ``.md`` file under *root* as a :class:`Document`.
+
+    The label is the first directory below the root, which makes a folder
+    layout such as ``finance/``, ``ai/``, ``security/`` act as categories.
+    """
+    root = Path(root)
+    if not root.is_dir():
+        raise FileNotFoundError(f"corpus directory not found: {root}")
+
+    documents: list[Document] = []
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = sorted(d for d in dirnames if d not in _SKIP_DIRS and not d.startswith("."))
+        for filename in sorted(filenames):
+            if not filename.lower().endswith(".md"):
+                continue
+            path = Path(dirpath) / filename
+            raw = path.read_text(encoding="utf-8", errors="ignore")
+            if len(raw.strip()) < 20:
+                continue
+            text = sanitise(raw)[:max_chars]
+            headings = tuple(h.strip() for h in re.findall(r"^#{1,3}\s+(.+)$", text, re.M))
+            title = headings[0] if headings else path.stem.replace("-", " ").replace("_", " ")
+            rel = path.relative_to(root).as_posix()
+            parts = rel.split("/")
+            label = parts[0] if len(parts) > 1 else "root"
+            documents.append(Document(rel, label, title, headings, text))
+
+    if len(documents) < 4:
+        raise ValueError(f"corpus too small: {len(documents)} documents (need at least 4)")
+    return documents
+
+
+def chunk_document(text: str, *, target_chars: int = 260, max_chars: int = 900) -> list[str]:
+    """Split a document into paragraph chunks for chunk-level retrieval."""
+    paragraphs = [p.strip() for p in re.split(r"\n\s*\n", text) if len(p.strip()) >= 15]
+    chunks: list[str] = []
+    buf = ""
+    for para in paragraphs:
+        if len(buf) + len(para) < target_chars:
+            buf = f"{buf}\n{para}" if buf else para
+        else:
+            if buf:
+                chunks.append(buf)
+            buf = para[:max_chars]
+    if buf:
+        chunks.append(buf)
+    return chunks or [text[:max_chars]]

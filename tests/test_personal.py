@@ -1,0 +1,80 @@
+"""Personal-brain tests: learning loop, explicit memory, forgetting, MCP."""
+
+import json
+import tempfile
+from pathlib import Path
+
+from pgnr import PersonalBrain
+from pgnr.mcp_server import handle
+
+PERSONA = Path(__file__).resolve().parents[1] / "examples" / "persona"
+
+
+def _brain(tmp: str) -> PersonalBrain:
+    return PersonalBrain([PERSONA], Path(tmp) / "state")
+
+
+def test_feedback_moves_ranking_toward_used_material():
+    with tempfile.TemporaryDirectory() as tmp:
+        brain = _brain(tmp)
+        query = "what should we charge retailers and how do we keep them"
+        before = {h["doc_id"]: h["score"] for h in brain.rank(query, top_k=18)}
+        for _ in range(6):
+            brain.learn(query,
+                        used=["persona/projects/pricing-strategy.md"],
+                        rejected=["persona/learning/spanish-practice.md"])
+        after_hits = brain.rank(query, top_k=18)
+        after = {h["doc_id"]: h["score"] for h in after_hits}
+        assert after["persona/projects/pricing-strategy.md"] > \
+            before["persona/projects/pricing-strategy.md"]
+        boost = {h["doc_id"]: h["personal_boost"] for h in after_hits}
+        assert boost["persona/projects/pricing-strategy.md"] > 0
+        assert brain.state["interactions"] == 6
+
+
+def test_explicit_memory_profile_and_forget():
+    with tempfile.TemporaryDirectory() as tmp:
+        brain = _brain(tmp)
+        brain.remember("prefers short, direct answers", kind="style")
+        brain.remember("prefers short, direct answers", kind="style")  # strengthens
+        profile = brain.profile()
+        facts = profile["explicit_memory"]["style"]
+        assert len(facts) == 1 and facts[0]["evidence"] == 2
+        assert profile["maturity"]["score"] > 0
+        result = brain.forget("short, direct")
+        assert result["forgot_facts"]
+        assert brain.profile()["explicit_memory"] == {}
+
+
+def test_context_pack_cites_and_separates_explicit_from_inferred():
+    with tempfile.TemporaryDirectory() as tmp:
+        brain = _brain(tmp)
+        brain.remember("no paid ads until retention is proven", kind="constraint")
+        pack = brain.context_pack("prepare the pricing decision")
+        assert "no paid ads" in pack
+        assert "persona/projects/" in pack  # cited doc_ids
+        assert "explicit" in pack.lower()
+
+
+def test_state_persists_across_restarts():
+    with tempfile.TemporaryDirectory() as tmp:
+        brain = _brain(tmp)
+        brain.remember("launch goal", kind="goal")
+        brain.learn("pricing", used=["persona/projects/pricing-strategy.md"])
+        reopened = _brain(tmp)
+        assert reopened.state["interactions"] == 1
+        assert reopened.profile()["explicit_memory"]["goal"]
+
+
+def test_mcp_tools_round_trip():
+    with tempfile.TemporaryDirectory() as tmp:
+        brain = _brain(tmp)
+        listed = handle(brain, {"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
+        names = [t["name"] for t in listed["result"]["tools"]]
+        assert "brain_context" in names and "brain_feedback" in names
+        called = handle(brain, {"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                                "params": {"name": "brain_remember",
+                                           "arguments": {"text": "likes evidence first",
+                                                         "kind": "style"}}})
+        assert not called["result"]["isError"]
+        assert "likes evidence first" in json.dumps(brain.profile())
