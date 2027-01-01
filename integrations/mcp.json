@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "pgnr-personal-brain": {
+      "command": "pgnr-mcp",
+      "env": {
+        "PGNR_SOURCES": "/path/to/notes:/path/to/skills:/path/to/memory",
+        "PGNR_STATE": "/path/to/.pgnr"
+      }
+    }
+  }
+}
