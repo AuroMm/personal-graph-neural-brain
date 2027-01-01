@@ -78,3 +78,16 @@ def test_mcp_tools_round_trip():
                                                          "kind": "style"}}})
         assert not called["result"]["isError"]
         assert "likes evidence first" in json.dumps(brain.profile())
+
+
+def test_vanishing_file_does_not_crash(tmp_path=None):
+    """A file deleted mid-scan must be skipped, never crash onboarding."""
+    import tempfile
+    from pathlib import Path
+    from pgnr.personal import _read_source_file, load_personal_sources
+    assert _read_source_file(Path("/nonexistent/gone.md")) == ""
+    with tempfile.TemporaryDirectory() as d:
+        root = Path(d)
+        (root / "a.md").write_text("# A\n" + "real content here " * 5, encoding="utf-8")
+        docs = load_personal_sources([root, root / "gone.md"])
+        assert len(docs) == 1

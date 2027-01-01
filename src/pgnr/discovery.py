@@ -88,7 +88,7 @@ def _inventory(path: Path) -> tuple[int, int, int, dict]:
         if _SENSITIVE.search(path.name):
             return 0, 0, 1, breakdown
         ok = path.suffix.lower() in _DOC_SUFFIXES
-        return (1, path.stat().st_size, 0, breakdown) if ok else (0, 0, 0, breakdown)
+        return (1, path.stat().st_size if path.exists() else 0, 0, breakdown) if ok else (0, 0, 0, breakdown)
     for dirpath, dirnames, filenames in os.walk(path):
         dirnames[:] = [d for d in dirnames if d not in _SKIP_DIRS and not d.startswith(".")]
         for name in filenames:

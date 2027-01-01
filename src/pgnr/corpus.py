@@ -70,7 +70,10 @@ def load_markdown_corpus(root: str | Path, *, max_chars: int = 20_000) -> list[D
             if not filename.lower().endswith(".md"):
                 continue
             path = Path(dirpath) / filename
-            raw = path.read_text(encoding="utf-8", errors="ignore")
+            try:
+                raw = path.read_text(encoding="utf-8", errors="ignore")
+            except OSError:
+                continue  # file vanished or unreadable mid-scan: skip, never crash
             if len(raw.strip()) < 20:
                 continue
             text = sanitise(raw)[:max_chars]

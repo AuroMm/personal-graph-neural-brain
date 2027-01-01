@@ -74,7 +74,7 @@ def load_personal_sources(sources: list[str | Path]) -> list[Document]:
     for source in sources:
         source = Path(source).expanduser()
         if not source.exists():
-            raise FileNotFoundError(f"source not found: {source}")
+            continue  # source vanished: skip it, other sources still load
         files: list[Path] = []
         if source.is_file():
             files = [source]
@@ -99,7 +99,7 @@ def load_personal_sources(sources: list[str | Path]) -> list[Document]:
             else:
                 label, doc_id = source.parent.name or "root", path.name
             documents.append(Document(doc_id, label, title, headings, text,
-                                      mtime=path.stat().st_mtime))
+                                      mtime=(path.stat().st_mtime if path.exists() else 0.0)))
     if not documents:
         raise ValueError("no readable documents in the given sources")
     return documents
@@ -107,7 +107,10 @@ def load_personal_sources(sources: list[str | Path]) -> list[Document]:
 
 def _read_source_file(path: Path) -> str:
     suffix = path.suffix.lower()
-    raw = path.read_text(encoding="utf-8", errors="ignore")
+    try:
+        raw = path.read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return ""  # file vanished or unreadable mid-scan: skip, never crash
     if suffix in (".md", ".txt"):
         return raw
     if suffix == ".jsonl":  # exported conversations: {"role": ..., "content": ...}
