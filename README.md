@@ -6,7 +6,7 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-blue.svg)](pyproject.toml)
-[![Tests](https://img.shields.io/badge/tests-25%20passing-brightgreen.svg)](tests/)
+[![Tests](https://img.shields.io/badge/tests-27%20passing-brightgreen.svg)](tests/)
 [![Local first](https://img.shields.io/badge/local--first-no%20API%20key-purple.svg)](docs/PRIVACY.md)
 
 ## 基于反洗钱图神经网络训练的 Agent Skill<br>李靖提出

@@ -54,3 +54,11 @@ def test_metrics_are_bounded():
     metrics = retrieval_metrics(scores, np.arange(10), relevance)
     for key in ("Hit5", "Hit10", "P5", "MRR"):
         assert 0.0 <= metrics[key] <= 1.0
+
+
+def test_chinese_tokenise_bigrams():
+    from pgnr.pipeline import tokenise
+    toks = tokenise("图神经网络训练")
+    assert "图神" in toks and "神经" in toks and "训练" in toks
+    assert "图神经" in toks
+    assert tokenise("hello world") == ["hello", "world"]

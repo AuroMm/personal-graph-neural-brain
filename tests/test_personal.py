@@ -105,3 +105,22 @@ def test_dedupe_scales_and_still_catches_near_duplicates():
     assert time.time() - start < 10
     assert report["near_duplicates_removed"] == 1, report
     assert len(kept) == 3000
+
+
+def test_document_cache_round_trip():
+    import tempfile, time
+    from pathlib import Path
+    from pgnr.personal import PersonalBrain
+    with tempfile.TemporaryDirectory() as d:
+        root = Path(d) / "notes"; root.mkdir()
+        for i in range(6):
+            (root / f"n{i}.md").write_text(f"# Note {i}\n" + f"topic{i} content " * 8, encoding="utf-8")
+        state = Path(d) / "state"
+        b1 = PersonalBrain([root], state)
+        assert (state / "documents.pkl").exists()
+        start = time.time()
+        b2 = PersonalBrain([root], state)
+        assert len(b2.documents) == len(b1.documents) == 6
+        (root / "n0.md").write_text("# Changed\n" + "newtopic " * 8, encoding="utf-8")
+        b3 = PersonalBrain([root], state)
+        assert any("newtopic" in doc.text for doc in b3.documents)

@@ -70,7 +70,24 @@ SEED_SOURCES = ["bm25x", "fusedx", "qexp", "bm25", "fused", "chunk_max"]
 
 
 def tokenise(text: str) -> list[str]:
-    return _TOKEN_RE.findall(text.lower())
+    """Latin words plus CJK bigrams/trigrams.
+
+    Greedy 2-4 character CJK chunks cut words at arbitrary boundaries and
+    wreck Chinese retrieval; overlapping bigrams/trigrams match how the
+    same phrase appears in queries and documents.
+    """
+    tokens: list[str] = []
+    for match in re.finditer(r"[a-zA-Z][a-zA-Z0-9_\-]{1,}|[\u4e00-\u9fff]+", text.lower()):
+        word = match.group()
+        if word[0] >= "\u4e00":
+            if len(word) == 1:
+                tokens.append(word)
+            else:
+                tokens.extend(word[i:i + 2] for i in range(len(word) - 1))
+                tokens.extend(word[i:i + 3] for i in range(len(word) - 2))
+        else:
+            tokens.append(word)
+    return tokens
 
 
 def rank_normalise(scores: np.ndarray) -> np.ndarray:
@@ -149,7 +166,7 @@ class GraphRetriever:
 
         # --- text embeddings: word TF-IDF + char TF-IDF -> SVD -------------
         self.word_vec = TfidfVectorizer(
-            max_features=40_000, ngram_range=(1, 2), token_pattern=TOKEN_PATTERN,
+            max_features=40_000, ngram_range=(1, 2), tokenizer=tokenise, token_pattern=None,
             sublinear_tf=True, min_df=2 if nd >= 8 else 1)
         self.char_vec = TfidfVectorizer(
             max_features=20_000, analyzer="char_wb", ngram_range=(2, 4),

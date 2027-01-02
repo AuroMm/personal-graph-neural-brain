@@ -198,6 +198,51 @@ def _dedupe(documents: list[Document]) -> tuple[list[Document], dict]:
                   "near_duplicates_removed": near}
 
 
+def _source_fingerprint(sources: list[str]) -> str:
+    """Cheap fingerprint of source files (path + mtime + size)."""
+    h = hashlib.sha1()
+    for source in sources:
+        root = Path(source).expanduser()
+        files = [root] if root.is_file() else [
+            Path(dp) / fn for dp, dns, fns in os.walk(root)
+            for fn in fns if Path(fn).suffix.lower() in (".md", ".txt", ".jsonl", ".json")
+            and not any(part in _SKIP_DIRS or part.startswith(".") for part in Path(dp).parts)]
+        for fp in sorted(files):
+            try:
+                st = fp.stat()
+                h.update(f"{fp}|{st.st_mtime}|{st.st_size}\n".encode())
+            except OSError:
+                continue
+    return h.hexdigest()
+
+
+def _load_documents_cached(sources: list[str], state_dir: Path):
+    """Load + dedupe documents, cached on disk by source fingerprint.
+
+    Re-reading and re-deduping thousands of files on every CLI call made
+    the brain too slow to use daily; the cache invalidates itself when
+    any source file changes.
+    """
+    import pickle
+    cache = state_dir / "documents.pkl"
+    fingerprint = _source_fingerprint(sources)
+    if cache.exists():
+        try:
+            saved = pickle.loads(cache.read_bytes())
+            if saved.get("fingerprint") == fingerprint:
+                return saved["documents"], saved["dedupe_report"]
+        except Exception:
+            pass
+    documents, report = _dedupe(load_personal_sources(sources))
+    try:
+        cache.write_bytes(pickle.dumps(
+            {"fingerprint": fingerprint, "documents": documents,
+             "dedupe_report": report}))
+    except OSError:
+        pass
+    return documents, report
+
+
 class PersonalBrain:
     """A local, inspectable, forgetful-on-request model of one person.
 
@@ -219,10 +264,9 @@ class PersonalBrain:
         self.state_dir.mkdir(parents=True, exist_ok=True)
         self.learning_rate = learning_rate
         self.decay = decay
-        loaded = load_personal_sources(self.sources)
-        self.documents, self.dedupe_report = _dedupe(loaded)
-        self.retriever = GraphRetriever(self.documents, SearchConfig(),
-                                        cache_dir=self.state_dir / "cache")
+        self.documents, self.dedupe_report = _load_documents_cached(
+            self.sources, self.state_dir)
+        self.retriever = self._load_retriever_cached()
         self.model = model or self._load_saved_model() or json.loads(json.dumps(DEFAULT_MODEL))
         self.state = self._load_state()
         self._doc_index = {d.doc_id: i for i, d in enumerate(self.documents)}
@@ -234,6 +278,34 @@ class PersonalBrain:
     @property
     def _state_path(self) -> Path:
         return self.state_dir / "brain_state.json"
+
+    def _load_retriever_cached(self):
+        """GraphRetriever from disk cache when sources are unchanged.
+
+        Building the graph (TF-IDF, SVD, propagation matrices) dominates
+        startup; caching it makes daily context/feedback calls seconds
+        instead of minutes.  Invalidates with the document cache.
+        """
+        import pickle
+        cache = self.state_dir / "retriever.pkl"
+        fingerprint = _source_fingerprint(self.sources)
+        if cache.exists():
+            try:
+                saved = pickle.loads(cache.read_bytes())
+                if saved.get("fingerprint") == fingerprint:
+                    retriever = saved["retriever"]
+                    retriever.cache_stats = {"hits": len(self.documents), "misses": 0}
+                    return retriever
+            except Exception:
+                pass
+        retriever = GraphRetriever(self.documents, SearchConfig(),
+                                   cache_dir=self.state_dir / "cache")
+        try:
+            cache.write_bytes(pickle.dumps(
+                {"fingerprint": fingerprint, "retriever": retriever}))
+        except Exception:
+            pass
+        return retriever
 
     def _load_state(self) -> dict:
         if self._state_path.exists():
