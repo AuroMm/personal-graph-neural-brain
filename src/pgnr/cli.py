@@ -12,12 +12,26 @@ import json
 import os
 import sys
 from pathlib import Path
+from typing import Any
 
 from .corpus import load_markdown_corpus
 from .discovery import discover, install_skill, onboard
-from .ingest_feedback import mcp_config_snippet, write_mcp_config
+from .ingest_feedback import (clamp_top_k, mcp_config_snippet,
+                              write_mcp_config)
 from .personal import FACT_KINDS, PersonalBrain
 from .pipeline import GraphRetriever, SearchConfig, write_run_outputs
+
+# CLI resource ceilings, aligned with the HTTP/MCP adapters (review4):
+# top_k clamps exactly like HTTP (clamp_top_k, max MAX_TOP_K=50);
+# token_budget clamps too, while rounds/max_nodes are refused above
+# the ceiling instead of silently truncated (training semantics).
+MAX_TOKEN_BUDGET = 8000
+MAX_ROUNDS = 500
+MAX_NODES = 200_000
+MAX_LEARN_ROUNDS = 20      # plan_learning's own bound
+MAX_SEARCH_LIMIT = 10      # search_github's own bound
+_MAX_TOOLS_BYTES = 1_000_000
+_MAX_TOOLS_LINES = 10_000
 
 
 def _config_sources(state: str) -> list[str] | None:
@@ -43,15 +57,28 @@ def _config_sources(state: str) -> list[str] | None:
 def _load_tools(path: str | None) -> list[str]:
     if not path:
         return []
-    return [line.strip() for line in Path(path).read_text(encoding="utf-8").splitlines()
-            if line.strip() and not line.startswith("#")]
+    tools_path = Path(path)
+    if tools_path.stat().st_size > _MAX_TOOLS_BYTES:
+        raise ValueError(
+            f"tools file too large (> {_MAX_TOOLS_BYTES} bytes): {path}")
+    lines = tools_path.read_text(encoding="utf-8").splitlines()
+    if len(lines) > _MAX_TOOLS_LINES:
+        raise ValueError(
+            f"tools file has too many lines (> {_MAX_TOOLS_LINES}): {path}")
+    tools = []
+    for line in lines:
+        stripped = line.strip()
+        if stripped and not stripped.startswith("#"):
+            tools.append(stripped)
+    return tools
 
 
-def _brain_parser(sub) -> None:
+def _brain_parser(
+        sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
     brain = sub.add_parser("brain", help="personal brain: an agent that learns its person")
     actions = brain.add_subparsers(dest="action", required=True)
 
-    def common(p):
+    def common(p: argparse.ArgumentParser) -> argparse.ArgumentParser:
         p.add_argument("--source", action="append", default=[],
                        help="notes/skills/memory directory or file; repeat for "
                             "several (default: sources recorded by onboard "
@@ -246,19 +273,21 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "learn":
         from .github_learning import ingest_repo_note, plan_learning, search_github
         if args.learn_action == "plan":
-            if args.rounds <= 0:
-                print("--rounds must be positive")
+            if not 1 <= args.rounds <= MAX_LEARN_ROUNDS:
+                print(f"--rounds must be between 1 and {MAX_LEARN_ROUNDS}")
                 return 2
             profile = {"maturity": {"score": 0}, "interactions_learned_from": 0}
-            sources = args.source or _config_sources(args.state)
-            if sources:
-                profile = PersonalBrain(sources, args.state).profile()
+            learn_sources: list[str | Path] = list(
+                args.source or _config_sources(args.state) or [])
+            if learn_sources:
+                profile = PersonalBrain(learn_sources, args.state).profile()
             print(json.dumps(plan_learning(profile, rounds=args.rounds),
                              ensure_ascii=False, indent=1))
         elif args.learn_action == "search":
             if args.limit <= 0:
                 print("--limit must be positive")
                 return 2
+            args.limit = min(args.limit, MAX_SEARCH_LIMIT)
             try:
                 print(json.dumps(search_github(args.track, limit=args.limit),
                                  ensure_ascii=False, indent=1))
@@ -312,14 +341,17 @@ def main(argv: list[str] | None = None) -> int:
             print("Nothing to install: pass --target <skill dir> and/or "
                   "--mcp-config [--mcp-config-path <file>].")
             return 2
-        sources = args.source or _config_sources(args.state)
-        parts: dict = {}
+        install_sources: list[str] | None = (
+            args.source or _config_sources(args.state))
+        parts: dict[str, Any] = {}
         if args.target:
-            parts["skill"] = install_skill(args.target, sources=sources,
+            parts["skill"] = install_skill(args.target,
+                                           sources=install_sources,
                                            state_dir=args.state)
         if args.mcp_config_path:
             try:
-                result = write_mcp_config(args.mcp_config_path, sources=sources,
+                result = write_mcp_config(args.mcp_config_path,
+                                          sources=install_sources,
                                           state_dir=args.state)
             except ValueError as exc:
                 print(str(exc))
@@ -327,7 +359,8 @@ def main(argv: list[str] | None = None) -> int:
             parts["mcp"] = {k: result[k] for k in
                             ("written_to", "merged", "servers")}
         elif args.mcp_config:
-            parts["mcp_snippet"] = mcp_config_snippet(sources, args.state)
+            parts["mcp_snippet"] = mcp_config_snippet(install_sources,
+                                                      args.state)
         if len(parts) == 1:
             # Single component keeps its historical flat shape; the bare
             # MCP snippet stays pipeable into a config file.
@@ -338,10 +371,10 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps(parts, ensure_ascii=False, indent=1))
         return 0
     if args.command == "onboard":
-        if args.rounds < 0:
-            print("--rounds must be >= 0")
+        if not 0 <= args.rounds <= MAX_ROUNDS:
+            print(f"--rounds must be between 0 and {MAX_ROUNDS}")
             return 2
-        sources = args.source
+        sources = list(args.source)
         if sources and not args.yes:
             # Explicit --source is not consent by itself: require --yes or
             # an existing consent record covering these sources.
@@ -391,11 +424,17 @@ def main(argv: list[str] | None = None) -> int:
         if getattr(args, "days", 1) <= 0:
             print("--days must be positive")
             return 2
-        if getattr(args, "rounds", 0) < 0:
-            print("--rounds must be >= 0")
+        if not 0 <= getattr(args, "rounds", 0) <= MAX_ROUNDS:
+            print(f"--rounds must be between 0 and {MAX_ROUNDS}")
             return 2
-        sources = args.source or _config_sources(args.state) or []
-        if not sources:
+        # Same clamp as HTTP/MCP: top_k into [1, MAX_TOP_K].
+        if hasattr(args, "top_k"):
+            args.top_k = clamp_top_k(args.top_k)
+        if hasattr(args, "token_budget"):
+            args.token_budget = min(args.token_budget, MAX_TOKEN_BUDGET)
+        brain_sources: list[str | Path] = list(
+            args.source or _config_sources(args.state) or [])
+        if not brain_sources:
             config_file = Path(args.state).expanduser() / "config.json"
             if args.action == "doctor":
                 # Doctor must diagnose a missing/broken setup, not
@@ -421,7 +460,7 @@ def main(argv: list[str] | None = None) -> int:
             print("No --source given and no onboard config at "
                   f"{config_file}; run `pgnr onboard --yes` first or pass --source.")
             return 2
-        brain = PersonalBrain(sources, args.state)
+        brain = PersonalBrain(brain_sources, args.state)
         if args.action == "context":
             print(brain.context_pack(args.task, top_k=args.top_k,
                                      token_budget=args.token_budget,
@@ -537,13 +576,16 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.command == "train":
-        if args.rounds < 0 or args.max_nodes <= 0:
-            print("--rounds must be >= 0 and --max-nodes positive")
+        if not 0 <= args.rounds <= MAX_ROUNDS:
+            print(f"--rounds must be between 0 and {MAX_ROUNDS}")
+            return 2
+        if not 1 <= args.max_nodes <= MAX_NODES:
+            print(f"--max-nodes must be between 1 and {MAX_NODES}")
             return 2
         try:
             documents = load_markdown_corpus(args.corpus)
             tools = _load_tools(args.tools)
-        except OSError as exc:
+        except (OSError, ValueError) as exc:
             print(str(exc))
             return 2
         if not documents:
@@ -563,12 +605,15 @@ def main(argv: list[str] | None = None) -> int:
             print(f"{name}: {path}")
         return 0
 
+    if args.command != "query":  # unreachable: argparse required=True
+        return 2
     # query: restore the training configuration + saved GNN weights
     # from model.json; inference builds the full (transductive) graph
     # and never retrains.
     if args.top_k <= 0:
         print("--top-k must be positive")
         return 2
+    args.top_k = clamp_top_k(args.top_k)  # same clamp as HTTP/MCP
     try:
         model = json.loads(Path(args.model).expanduser()
                            .read_text(encoding="utf-8"))
@@ -582,7 +627,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         documents = load_markdown_corpus(args.corpus)
         tools = _load_tools(args.tools)
-    except OSError as exc:
+    except (OSError, ValueError) as exc:
         print(str(exc))
         return 2
     if not documents:

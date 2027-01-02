@@ -85,13 +85,23 @@ from __future__ import annotations
 
 import copy
 import math
+from collections.abc import Iterable
 from dataclasses import dataclass
+from typing import Any, Callable
 
 import numpy as np
 
 _LOG_SCALE_MIN, _LOG_SCALE_MAX = -2.0, 3.0  # scale in [0.14, 20]
 _GRAD_CLIP = 5.0
 _NORM_EPS = 1e-8
+# Mixed precision: master parameters and the Adam state stay float64;
+# activations, adjacency weights and matmuls run in the compute dtype.
+# "auto" picks float32 once the graph is large enough for it to pay
+# (and for float32 rounding to be irrelevant next to sampling noise),
+# float64 below that so small-graph training and finite-difference
+# gradient checks stay exact — a float32 loss cannot resolve the
+# 1e-6 perturbations a gradient check differentiates.
+_FLOAT32_MIN_NODES = 512
 
 
 @dataclass
@@ -153,9 +163,21 @@ class GNNConfig:
     # Symmetric InfoNCE: also contrast each document against all
     # anchor queries (mean of the two directions).
     anchor_symmetric: bool = False
+    # Compute dtype for activations/matmul: "auto" (float32 at
+    # >= _FLOAT32_MIN_NODES nodes, else float64), or force
+    # "float32" / "float64".  Master weights stay float64 either way.
+    compute_dtype: str = "auto"
+    # Neighbour-sampling cap (GraphSAGE-style fanout): per relation and
+    # source node, at most this many neighbours enter aggregation,
+    # sampled deterministically without replacement and renormalised
+    # by the kept degree.  0 = off (small-graph behaviour unchanged).
+    # Sampling is static per edge set, so gradients stay exact for the
+    # sampled graph; add_edges/remove_edges resample the touched
+    # relation deterministically from its final edge set.
+    max_neighbors_per_node: int = 0
 
     def __post_init__(self) -> None:
-        def _bad(name: str, value, rule: str) -> None:
+        def _bad(name: str, value: object, rule: str) -> None:
             raise ValueError(f"GNNConfig.{name}={value!r} violates {rule}")
 
         if not isinstance(self.hidden_dim, (int, np.integer)) or self.hidden_dim < 1:
@@ -218,6 +240,13 @@ class GNNConfig:
         for name in ("anchor_stopgrad_doc", "anchor_symmetric"):
             if not isinstance(getattr(self, name), bool):
                 _bad(name, getattr(self, name), "bool")
+        if self.compute_dtype not in ("auto", "float32", "float64"):
+            _bad("compute_dtype", self.compute_dtype,
+                 "'auto', 'float32' or 'float64'")
+        if (not isinstance(self.max_neighbors_per_node, (int, np.integer))
+                or self.max_neighbors_per_node < 0):
+            _bad("max_neighbors_per_node", self.max_neighbors_per_node,
+                 ">= 0")
 
 
 def _sigmoid(x: np.ndarray) -> np.ndarray:
@@ -230,8 +259,12 @@ def _safe_normalise_rows(x: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndar
     Returns (normalised, norms, safe_mask).  The backward pass must use
     the same mask so a zero row produces zero gradient, not dz/1e-12.
     """
-    norms = np.linalg.norm(x, axis=1, keepdims=True)
-    safe = (norms[:, 0] > _NORM_EPS)
+    # Norms accumulate in float64 even for float32 rows: the sum of
+    # squares is the one place float32 rounding/overflow bites first.
+    norms64 = np.sqrt(np.sum(x * x, axis=1, keepdims=True,
+                             dtype=np.float64))
+    safe = (norms64[:, 0] > _NORM_EPS)
+    norms = norms64.astype(x.dtype, copy=False)
     out = np.zeros_like(x)
     if safe.any():
         out[safe] = x[safe] / norms[safe]
@@ -239,9 +272,11 @@ def _safe_normalise_rows(x: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndar
 
 
 def _clip_grads(grads: dict[str, np.ndarray],
-                names, max_norm: float = _GRAD_CLIP) -> float:
+                names: Iterable[str],
+                max_norm: float = _GRAD_CLIP) -> float:
     """Global-norm gradient clipping in place over ``names``."""
-    total = math.sqrt(sum(float(np.sum(grads[n] ** 2))
+    names = list(names)
+    total = math.sqrt(sum(float(np.sum(grads[n] ** 2, dtype=np.float64))
                           for n in names if n in grads))
     if total > max_norm:
         factor = max_norm / total
@@ -274,15 +309,26 @@ class RelationGNN:
                  relation_names: list[str], n_docs: int,
                  config: GNNConfig | None = None,
                  doc_labels: np.ndarray | None = None,
-                 frozen_doc_ids=None):
+                 frozen_doc_ids: Iterable[int] | np.ndarray | None = None
+                 ) -> None:
         self.config = config or GNNConfig()
         cfg = self.config
-        self.X = np.asarray(node_features, dtype=np.float64)
-        if self.X.ndim != 2:
-            raise ValueError(f"node_features must be 2-D, got {self.X.shape}")
-        if not np.all(np.isfinite(self.X)):
+        features64 = np.asarray(node_features, dtype=np.float64)
+        if features64.ndim != 2:
+            raise ValueError(
+                f"node_features must be 2-D, got {features64.shape}")
+        if not np.all(np.isfinite(features64)):
             raise ValueError("node_features contains non-finite values")
-        self.n_nodes, self.d_in = self.X.shape
+        self.n_nodes, self.d_in = features64.shape
+        if cfg.compute_dtype == "auto":
+            use_f32 = self.n_nodes >= _FLOAT32_MIN_NODES
+        else:
+            use_f32 = cfg.compute_dtype == "float32"
+        self._dtype = np.dtype(np.float32 if use_f32 else np.float64)
+        self.X = features64.astype(self._dtype, copy=False)
+        if not np.all(np.isfinite(self.X)):
+            raise ValueError(
+                "node_features overflow the float32 compute dtype")
         if not (0 <= int(n_docs) <= self.n_nodes):
             raise ValueError(
                 f"n_docs={n_docs} out of range for {self.n_nodes} nodes")
@@ -336,9 +382,6 @@ class RelationGNN:
         self._forbidden_pairs: set[tuple[int, int]] = set()
 
         rng = np.random.RandomState(cfg.seed)
-        # Edge sampling gets its own stream so toggling the cap never
-        # changes parameter initialisation.
-        edge_rng = np.random.RandomState(cfg.seed + 7919)
 
         # While the category head is on, doc-category edges are excluded
         # from message passing: otherwise the head reads its label off
@@ -349,44 +392,21 @@ class RelationGNN:
             excluded.add("doc-category")
         self._excluded_relations = frozenset(excluded)
 
+        # Master directed edge list (self-loops dropped; duplicates as
+        # supplied are kept, so constructor semantics are unchanged).
+        # add_edges/remove_edges mutate this and rebuild only the
+        # touched relations — no full reconstruction, no retraining.
+        keep = src_all != dst_all
+        self._edge_src = src_all[keep].astype(np.int64)
+        self._edge_dst = dst_all[keep].astype(np.int64)
+        self._edge_type = type_all[keep].astype(np.int64)
+
         # Per-relation row-normalised adjacency as edge lists, pre-sorted
         # for segment-sum aggregation (np.add.reduceat) in both directions;
         # np.add.at over every edge each epoch is the slow path.
-        self._rel_edges: list[dict | None] = []
-        for r, name in enumerate(self.relation_names):
-            if name in excluded:
-                self._rel_edges.append(None)
-                continue
-            mask = type_all == r
-            src = src_all[mask].astype(int)
-            dst = dst_all[mask].astype(int)
-            keep = src != dst  # no self-loops: neighbours only
-            src, dst = src[keep], dst[keep]
-            if len(src) == 0:
-                self._rel_edges.append(None)
-                continue
-            cap = cfg.max_edges_per_relation
-            if cap and len(src) > cap:  # large-corpus edge sampling
-                # Sample undirected pairs as atoms so (i, j) and (j, i)
-                # are kept or dropped together (symmetry preserved).
-                lo = np.minimum(src, dst)
-                hi = np.maximum(src, dst)
-                pair_key = lo.astype(np.int64) * max(self.n_nodes, 1) + hi
-                uniq_keys, inverse = np.unique(pair_key, return_inverse=True)
-                n_pairs = max(cap // 2, 1)
-                if len(uniq_keys) > n_pairs:
-                    chosen = edge_rng.choice(len(uniq_keys), n_pairs,
-                                             replace=False)
-                    keep_mask = np.isin(inverse, chosen)
-                    src, dst = src[keep_mask], dst[keep_mask]
-            degree = np.bincount(src, minlength=self.n_nodes).astype(np.float64)
-            degree[degree == 0] = 1.0
-            w = 1.0 / degree[src]
-            self._rel_edges.append({
-                "src": src, "dst": dst, "w": w,
-                "fwd": self._segment_index(src),
-                "bwd": self._segment_index(dst),
-            })
+        self._rel_edges: list[dict[str, Any] | None] = [
+            self._build_relation(r)
+            for r in range(len(self.relation_names))]
         self._active = np.array([e is not None for e in self._rel_edges])
 
         h = cfg.hidden_dim
@@ -409,10 +429,10 @@ class RelationGNN:
         self.params["b_fb"] = np.zeros(1)
         self.params["W_att"] = np.zeros((h, len(self.relation_names)))
         self.params["b_att"] = np.zeros(len(self.relation_names))
-        self.history: list[dict] = []
+        self.history: list[dict[str, Any]] = []
 
     # ------------------------------------------------------------ freezing
-    def freeze_docs(self, doc_ids) -> None:
+    def freeze_docs(self, doc_ids: Iterable[int] | np.ndarray) -> None:
         """Freeze judged documents: no ``doc_emb`` update, no gradient
         into their node rows (stop-grad) during any training.  Call
         before ``fit`` for an honest held-out evaluation."""
@@ -424,7 +444,8 @@ class RelationGNN:
         return np.flatnonzero(self._frozen_docs)
 
     # ---------------------------------------------------------- validation
-    def _validate_indices(self, ids, name: str) -> np.ndarray:
+    def _validate_indices(self, ids: Iterable[int] | np.ndarray,
+                          name: str) -> np.ndarray:
         arr = np.asarray(list(ids) if not isinstance(ids, np.ndarray)
                          else ids, dtype=np.int64).reshape(-1)
         if len(arr) and (arr.min() < 0 or arr.max() >= self.n_docs):
@@ -433,7 +454,9 @@ class RelationGNN:
                 "negative ids would silently wrap")
         return arr.astype(int)
 
-    def _validate_pairs(self, pairs, name: str) -> np.ndarray:
+    def _validate_pairs(
+            self, pairs: Iterable[tuple[int, int]] | np.ndarray,
+            name: str) -> np.ndarray:
         arr = np.asarray(pairs, dtype=np.int64)
         if arr.size == 0:
             return np.empty((0, 2), dtype=int)
@@ -445,8 +468,10 @@ class RelationGNN:
                 "negative ids would silently wrap")
         return arr.astype(int)
 
-    def _validate_query_features(self, query_features, name="query_features"):
-        qf = np.asarray(query_features, dtype=np.float64)
+    def _validate_query_features(
+            self, query_features: np.ndarray,
+            name: str = "query_features") -> np.ndarray:
+        qf = np.asarray(query_features, dtype=self._dtype)
         if qf.shape != (self.n_docs, self.d_in):
             raise ValueError(
                 f"{name} must have shape (n_docs={self.n_docs}, "
@@ -456,7 +481,9 @@ class RelationGNN:
             raise ValueError(f"{name} contains non-finite values")
         return qf
 
-    def _segment_index(self, keys: np.ndarray):
+    def _segment_index(
+            self, keys: np.ndarray
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         """Sort order + reduceat starts for summing rows grouped by node."""
         order = np.argsort(keys, kind="stable")
         counts = np.bincount(keys, minlength=self.n_nodes)
@@ -464,12 +491,181 @@ class RelationGNN:
         present = counts > 0
         return order, starts[:-1][present], present
 
-    def _aggregate(self, segment, values: np.ndarray) -> np.ndarray:
+    def _aggregate(
+            self,
+            segment: tuple[np.ndarray, np.ndarray, np.ndarray],
+            values: np.ndarray) -> np.ndarray:
         order, starts, present = segment
-        out = np.zeros((self.n_nodes, values.shape[1]))
+        out = np.zeros((self.n_nodes, values.shape[1]), dtype=values.dtype)
         if len(starts):
             out[present] = np.add.reduceat(values[order], starts, axis=0)
         return out
+
+    # ------------------------------------------------- incremental edges
+    @property
+    def dtype(self) -> np.dtype:
+        """Resolved compute dtype (activations/matmul), not master weights."""
+        return self._dtype
+
+    def _cast(self, arr: np.ndarray) -> np.ndarray:
+        return arr.astype(self._dtype, copy=False)
+
+    def _build_relation(self, r: int) -> dict[str, Any] | None:
+        """(Re)build one relation's aggregation structure from the
+        master edge list, applying the sampling caps.  Sampling uses a
+        per-relation RNG stream, so rebuilding after add_edges gives
+        exactly what a fresh constructor on the final edge set gives."""
+        cfg = self.config
+        if self.relation_names[r] in self._excluded_relations:
+            return None
+        mask = self._edge_type == r
+        src = self._edge_src[mask].astype(int)
+        dst = self._edge_dst[mask].astype(int)
+        if len(src) == 0:
+            return None
+        rng = np.random.RandomState(cfg.seed + 7919 + 104729 * r)
+        fanout = cfg.max_neighbors_per_node
+        if fanout:
+            # Neighbour sampling: cap each source node's fanout.
+            order = np.argsort(src, kind="stable")
+            counts = np.bincount(src, minlength=self.n_nodes)
+            starts = np.concatenate([[0], np.cumsum(counts)])
+            keep_mask = np.ones(len(src), dtype=bool)
+            for node in np.flatnonzero(counts > fanout):
+                group = order[starts[node]:starts[node + 1]]
+                chosen = rng.choice(len(group), fanout, replace=False)
+                drop = np.ones(len(group), dtype=bool)
+                drop[chosen] = False
+                keep_mask[group[drop]] = False
+            src, dst = src[keep_mask], dst[keep_mask]
+        cap = cfg.max_edges_per_relation
+        if cap and len(src) > cap:  # large-corpus edge sampling
+            # Sample undirected pairs as atoms so (i, j) and (j, i)
+            # are kept or dropped together (symmetry preserved).
+            lo = np.minimum(src, dst)
+            hi = np.maximum(src, dst)
+            pair_key = lo.astype(np.int64) * max(self.n_nodes, 1) + hi
+            uniq_keys, inverse = np.unique(pair_key, return_inverse=True)
+            n_pairs = max(cap // 2, 1)
+            if len(uniq_keys) > n_pairs:
+                chosen = rng.choice(len(uniq_keys), n_pairs,
+                                    replace=False)
+                keep_mask = np.isin(inverse, chosen)
+                src, dst = src[keep_mask], dst[keep_mask]
+        degree = np.bincount(src, minlength=self.n_nodes).astype(np.float64)
+        degree[degree == 0] = 1.0
+        w = (1.0 / degree[src]).astype(self._dtype, copy=False)
+        return {"src": src, "dst": dst, "w": w,
+                "fwd": self._segment_index(src),
+                "bwd": self._segment_index(dst)}
+
+    def _validate_edge_arrays(
+            self, edge_src: Iterable[int] | np.ndarray,
+            edge_dst: Iterable[int] | np.ndarray,
+            edge_type: Iterable[int] | np.ndarray
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        src = np.asarray(edge_src, dtype=np.int64).reshape(-1)
+        dst = np.asarray(edge_dst, dtype=np.int64).reshape(-1)
+        typ = np.asarray(edge_type, dtype=np.int64).reshape(-1)
+        if not (len(src) == len(dst) == len(typ)):
+            raise ValueError("edge_src/edge_dst/edge_type length mismatch")
+        if len(src):
+            for name, arr in (("edge_src", src), ("edge_dst", dst)):
+                if arr.min() < 0 or arr.max() >= self.n_nodes:
+                    raise ValueError(f"{name} endpoint out of range "
+                                     f"[0, {self.n_nodes})")
+            if typ.min() < 0 or typ.max() >= len(self.relation_names):
+                raise ValueError(
+                    "edge_type id out of range for relation_names")
+        keep = src != dst  # self-loops never enter message passing
+        return src[keep], dst[keep], typ[keep]
+
+    def _edge_keys(self, src: np.ndarray, dst: np.ndarray,
+                   typ: np.ndarray) -> np.ndarray:
+        return ((src * max(self.n_nodes, 1) + dst)
+                * len(self.relation_names) + typ)
+
+    def _rebuild_relations(self, relations: Iterable[int]) -> None:
+        for r in sorted(set(int(x) for x in relations)):
+            self._rel_edges[r] = self._build_relation(r)
+        self._active = np.array([e is not None for e in self._rel_edges])
+
+    def edge_arrays(self) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """Copies of the master directed (src, dst, type) edge arrays."""
+        return (self._edge_src.copy(), self._edge_dst.copy(),
+                self._edge_type.copy())
+
+    def add_edges(self, edge_src: Iterable[int] | np.ndarray,
+                  edge_dst: Iterable[int] | np.ndarray,
+                  edge_type: Iterable[int] | np.ndarray) -> int:
+        """Add directed edges without rebuilding the encoder.
+
+        Both directions of an undirected edge should be supplied, as
+        in the constructor.  Self-loops are dropped and edges already
+        present are not duplicated; only the touched relations are
+        rebuilt (sampling caps re-applied deterministically).
+        Excluded relations are stored but stay out of message passing.
+        Returns the number of directed edges actually added.
+        Parameters and training state are untouched — call ``fit`` /
+        ``finetune_feedback`` explicitly if the new edges should also
+        train the encoder."""
+        src, dst, typ = self._validate_edge_arrays(
+            edge_src, edge_dst, edge_type)
+        if len(src) == 0:
+            return 0
+        keys = self._edge_keys(src, dst, typ)
+        _, first = np.unique(keys, return_index=True)
+        src, dst, typ, keys = src[first], dst[first], typ[first], keys[first]
+        existing = self._edge_keys(self._edge_src, self._edge_dst,
+                                   self._edge_type)
+        fresh = ~np.isin(keys, existing)
+        if not fresh.any():
+            return 0
+        src, dst, typ = src[fresh], dst[fresh], typ[fresh]
+        self._edge_src = np.concatenate([self._edge_src, src])
+        self._edge_dst = np.concatenate([self._edge_dst, dst])
+        self._edge_type = np.concatenate([self._edge_type, typ])
+        self._rebuild_relations(typ)
+        return int(len(src))
+
+    def remove_edges(self, edge_src: Iterable[int] | np.ndarray,
+                     edge_dst: Iterable[int] | np.ndarray,
+                     edge_type: Iterable[int] | np.ndarray) -> int:
+        """Remove directed edges (all copies); rebuild touched
+        relations only.  Returns directed edges removed."""
+        src, dst, typ = self._validate_edge_arrays(
+            edge_src, edge_dst, edge_type)
+        if len(src) == 0 or len(self._edge_src) == 0:
+            return 0
+        drop_keys = np.unique(self._edge_keys(src, dst, typ))
+        keys = self._edge_keys(self._edge_src, self._edge_dst,
+                               self._edge_type)
+        drop = np.isin(keys, drop_keys)
+        if not drop.any():
+            return 0
+        touched = self._edge_type[drop]
+        keep = ~drop
+        self._edge_src = self._edge_src[keep]
+        self._edge_dst = self._edge_dst[keep]
+        self._edge_type = self._edge_type[keep]
+        self._rebuild_relations(touched)
+        return int(drop.sum())
+
+    def update_edges(
+            self,
+            add: tuple[Iterable[int] | np.ndarray,
+                       Iterable[int] | np.ndarray,
+                       Iterable[int] | np.ndarray] | None = None,
+            remove: tuple[Iterable[int] | np.ndarray,
+                          Iterable[int] | np.ndarray,
+                          Iterable[int] | np.ndarray] | None = None,
+    ) -> dict[str, int]:
+        """Apply removals then additions in one call (an edge named in
+        both ends up present).  Each side is a ``(src, dst, type)``
+        triple of parallel arrays.  Returns directed-edge counts."""
+        removed = self.remove_edges(*remove) if remove is not None else 0
+        added = self.add_edges(*add) if add is not None else 0
+        return {"added": added, "removed": removed}
 
     # ------------------------------------------------------------- forward
     def _forward(self, gate_scale: np.ndarray | None = None) -> tuple[np.ndarray, dict]:
@@ -481,14 +677,15 @@ class RelationGNN:
         normalisation).
         """
         cfg, p = self.config, self.params
-        h0 = self.X @ p["W_in"]
+        h0 = self.X @ self._cast(p["W_in"])
         if cfg.use_doc_emb:
-            h0[:self.n_docs] += cfg.doc_emb_scale * p["doc_emb"]
+            h0[:self.n_docs] += cfg.doc_emb_scale * self._cast(p["doc_emb"])
         gates = self._normalised_gates()
         if gate_scale is not None:
-            gates = gates * np.asarray(gate_scale, dtype=np.float64)
+            gates = gates * np.asarray(gate_scale, dtype=self._dtype)
         hidden = h0
         layer_caches = []
+        layer_weights = []
         for layer in range(cfg.layers):
             messages = np.zeros_like(hidden)
             per_relation = []
@@ -500,7 +697,9 @@ class RelationGNN:
                     edges["fwd"], edges["w"][:, None] * hidden[edges["dst"]])
                 per_relation.append(agg)
                 messages += gates[r] * agg
-            pre = messages @ p[f"W_{layer}"]
+            w_layer = self._cast(p[f"W_{layer}"])
+            layer_weights.append(w_layer)
+            pre = messages @ w_layer
             act = np.tanh(pre)
             hidden = cfg.teleport * h0 + (1.0 - cfg.teleport) * act
             layer_caches.append(
@@ -509,8 +708,8 @@ class RelationGNN:
         raw = hidden[:self.n_docs]
         z, norms, safe = _safe_normalise_rows(raw)
         cache = {"h0": h0, "gates": gates, "hidden": hidden,
-                 "layers": layer_caches, "raw": raw, "norms": norms,
-                 "safe": safe, "z": z}
+                 "layers": layer_caches, "weights": layer_weights,
+                 "raw": raw, "norms": norms, "safe": safe, "z": z}
         return z, cache
 
     def encode_docs(self) -> np.ndarray:
@@ -526,13 +725,14 @@ class RelationGNN:
         interpretable, but a single active relation's gate is pinned
         at 1 (zero gradient) by construction.
         """
+        # Softmax in float64 (tiny vector, gate stability), then cast.
         raw = self.params["gates"]
         gates = np.zeros(len(raw))
         if self._active.any():
             shifted = raw[self._active] - raw[self._active].max()
             exp = np.exp(shifted)
             gates[self._active] = self._active.sum() * exp / exp.sum()
-        return gates
+        return gates.astype(self._dtype, copy=False)
 
     def encode_nodes(self) -> np.ndarray:
         """L2-normalised embeddings for *all* nodes (docs/entities/persons)."""
@@ -555,9 +755,10 @@ class RelationGNN:
 
     def _project_query(self, query_emb: np.ndarray) -> np.ndarray:
         """Unnormalised query projection: W_in then optional W_q adapter."""
-        q = np.asarray(query_emb, dtype=np.float64) @ self.params["W_in"]
+        q = (np.asarray(query_emb, dtype=self._dtype)
+             @ self._cast(self.params["W_in"]))
         if self.config.query_adapter:
-            q = q @ self.params["W_q"]
+            q = q @ self._cast(self.params["W_q"])
         return q
 
     def attention_weights(self, query_emb: np.ndarray) -> np.ndarray:
@@ -567,12 +768,13 @@ class RelationGNN:
         ``encode_query``/``fit_attention``, so training and inference
         see the same logits.
         """
-        qe = np.asarray(query_emb, dtype=np.float64)
+        qe = np.asarray(query_emb, dtype=self._dtype)
         if qe.ndim != 2 or qe.shape[1] != self.d_in:
             raise ValueError(
                 f"query_emb must have shape (n, {self.d_in}), got {qe.shape}")
         q, _, _ = _safe_normalise_rows(self._project_query(qe))
-        logits = q @ self.params["W_att"] + self.params["b_att"]
+        logits = (q @ self._cast(self.params["W_att"])
+                  + self._cast(self.params["b_att"]))
         if not self._active.any():
             return np.zeros_like(logits)
         logits[:, ~self._active] = -1e9
@@ -587,22 +789,24 @@ class RelationGNN:
         enter the graph.  It is trained into doc space by the anchor
         loss (on by default) during ``fit``.
         """
-        qe = np.asarray(query_emb, dtype=np.float64)
+        qe = np.asarray(query_emb, dtype=self._dtype)
         if qe.ndim != 2 or qe.shape[1] != self.d_in:
             raise ValueError(
                 f"query_emb must have shape (n, {self.d_in}), got {qe.shape}")
         q, _, _ = _safe_normalise_rows(self._project_query(qe))
         return q.astype(np.float32)
 
-    def score_query_docs(self, query_emb: np.ndarray,
-                         doc_indices=None) -> np.ndarray:
+    def score_query_docs(
+            self, query_emb: np.ndarray,
+            doc_indices: Iterable[int] | np.ndarray | None = None
+    ) -> np.ndarray:
         """Canonical query-document score, identical to the feedback
         training objective: ``scale*cos + (q*z).W_fb + b_fb + bias``.
 
         ``query_emb`` is a single ``(d_in,)`` text embedding (or
         ``(1, d_in)``).  Returns one score per selected document.
         """
-        qe = np.asarray(query_emb, dtype=np.float64).reshape(-1)
+        qe = np.asarray(query_emb, dtype=self._dtype).reshape(-1)
         if qe.shape != (self.d_in,):
             raise ValueError(
                 f"query_emb must have shape ({self.d_in},), got {qe.shape}")
@@ -615,7 +819,8 @@ class RelationGNN:
         p = self.params
         scale = float(np.exp(np.clip(p["log_scale"][0],
                                      _LOG_SCALE_MIN, _LOG_SCALE_MAX)))
-        return (scale * (z @ q) + (z * q[None, :]) @ p["W_fb"]
+        return (scale * (z @ q)
+                + (z * q[None, :]) @ self._cast(p["W_fb"])
                 + float(p["b_fb"][0]) + float(p["bias"][0]))
 
     def relation_gates(self) -> dict[str, float]:
@@ -672,9 +877,11 @@ class RelationGNN:
                 "set too dense for rejection sampling")
         return np.concatenate(chunks)[:n_neg].astype(int)
 
-    def _sample_anchor_negatives(self, owners: np.ndarray,
-                                 forbidden: set[tuple[int, int]],
-                                 rng: np.random.RandomState):
+    def _sample_anchor_negatives(
+            self, owners: np.ndarray,
+            forbidden: set[tuple[int, int]],
+            rng: np.random.RandomState
+    ) -> tuple[np.ndarray, np.ndarray]:
         """One negative doc per owner: never the owner, never forbidden.
 
         Owners for whom every other document is forbidden are dropped
@@ -746,13 +953,14 @@ class RelationGNN:
                  if len(positives) or len(negatives)
                  else np.empty((0, 2), dtype=int))
         labels = np.concatenate([np.ones(len(positives)),
-                                 -np.ones(len(negatives))])
+                                 -np.ones(len(negatives))]).astype(
+                                     self._dtype, copy=False)
         cos = np.sum(z[pairs[:, 0]] * z[pairs[:, 1]], axis=1)
         scores = scale * cos + bias
         if len(pairs):
             # Class-balanced weights: positives are 1/(1+neg_per_pos) of
             # the batch but carry half the loss.
-            weights = np.empty(len(pairs))
+            weights = np.empty(len(pairs), dtype=self._dtype)
             if len(positives) and len(negatives):
                 weights[:len(positives)] = 0.5 / len(positives)
                 weights[len(positives):] = 0.5 / len(negatives)
@@ -762,11 +970,12 @@ class RelationGNN:
             bce = np.logaddexp(0.0, -labels * scores)
             p_err = _sigmoid(-labels * scores)
             if gamma == 0.0:
-                loss = float(np.sum(weights * bce))
+                loss = float(np.sum(weights * bce, dtype=np.float64))
                 dscores = weights * p_err * (-labels)
             else:
                 focal_w = p_err ** gamma
-                loss = float(np.sum(weights * focal_w * bce))
+                loss = float(np.sum(weights * focal_w * bce,
+                                    dtype=np.float64))
                 # Exact derivative incl. focal weight's own derivative.
                 dw = gamma * focal_w * (1.0 - p_err) * (-labels)
                 dscores = weights * (dw * bce + focal_w * p_err * (-labels))
@@ -777,8 +986,9 @@ class RelationGNN:
         np.add.at(dz, pairs[:, 0], (dscores * scale)[:, None] * z[pairs[:, 1]])
         np.add.at(dz, pairs[:, 1], (dscores * scale)[:, None] * z[pairs[:, 0]])
         grads: dict[str, np.ndarray] = {
-            "log_scale": np.array([np.sum(dscores * (scores - bias))]),
-            "bias": np.array([np.sum(dscores)]),
+            "log_scale": np.array([np.sum(dscores * (scores - bias),
+                                          dtype=np.float64)]),
+            "bias": np.array([np.sum(dscores, dtype=np.float64)]),
         }
 
         # Query-anchor loss: align the query projection with its own
@@ -790,8 +1000,9 @@ class RelationGNN:
         q_pre = None
         if cfg.anchor_weight > 0 and query_features is not None:
             qf = self._validate_query_features(query_features)
-            q_pre = qf @ p["W_in"]
-            q_raw_all = q_pre @ p["W_q"] if cfg.query_adapter else q_pre
+            q_pre = qf @ self._cast(p["W_in"])
+            q_raw_all = (q_pre @ self._cast(p["W_q"])
+                         if cfg.query_adapter else q_pre)
             q, q_norms, q_safe = _safe_normalise_rows(q_raw_all)
             # Anchor trains on training-side documents only
             # (anchor_indices); held-out judged docs never anchor.
@@ -845,8 +1056,10 @@ class RelationGNN:
                         exp = np.exp(logits)
                         probs = exp / exp.sum(axis=1, keepdims=True)
                         rows = np.arange(stop - start)
-                        anchor_loss += float(-np.sum(np.log(np.maximum(
-                            probs[rows, start + rows], 1e-12))))
+                        anchor_loss += float(-np.sum(
+                            np.log(np.maximum(
+                                probs[rows, start + rows], 1e-12)),
+                            dtype=np.float64))
                         dlogits = probs
                         dlogits[rows, start + rows] -= 1.0
                         dlogits *= weight / (n_anchor * tau)
@@ -872,13 +1085,15 @@ class RelationGNN:
                     a_pairs = np.vstack([
                         np.stack([owners, owners], axis=1),
                         np.stack([owners, anchor_negs], axis=1)])
-                    a_labels = np.concatenate([np.ones(n_anchor),
-                                               -np.ones(n_anchor)])
+                    a_labels = np.concatenate(
+                        [np.ones(n_anchor),
+                         -np.ones(n_anchor)]).astype(self._dtype, copy=False)
                     a_cos = np.sum(q[a_pairs[:, 0]] * z[a_pairs[:, 1]],
                                    axis=1)
                     a_scores = scale * a_cos + bias
-                    loss += cfg.anchor_weight * float(
-                        np.mean(np.logaddexp(0.0, -a_labels * a_scores)))
+                    loss += cfg.anchor_weight * float(np.mean(
+                        np.logaddexp(0.0, -a_labels * a_scores),
+                        dtype=np.float64))
                     da = (cfg.anchor_weight
                           * _sigmoid(-a_labels * a_scores)
                           * (-a_labels) / len(a_pairs))
@@ -887,9 +1102,10 @@ class RelationGNN:
                     if not cfg.anchor_stopgrad_doc:
                         np.add.at(dz, a_pairs[:, 1],
                                   (da * scale)[:, None] * q[a_pairs[:, 0]])
-                    grads["log_scale"] += np.array(
-                        [np.sum(da * (a_scores - bias))])
-                    grads["bias"] += np.array([np.sum(da)])
+                    grads["log_scale"] += np.array([np.sum(
+                        da * (a_scores - bias), dtype=np.float64)])
+                    grads["bias"] += np.array(
+                        [np.sum(da, dtype=np.float64)])
             dq_raw = np.zeros_like(q)
             if q_safe.any():
                 dq_raw[q_safe] = (
@@ -901,7 +1117,8 @@ class RelationGNN:
         grads.setdefault("W_fb", np.zeros_like(p["W_fb"]))
         grads.setdefault("b_fb", np.zeros_like(p["b_fb"]))
         if feedback_query is not None and (feedback_pos or feedback_neg):
-            fq_vec = np.asarray(feedback_query, dtype=np.float64).reshape(-1)
+            fq_vec = np.asarray(feedback_query,
+                                dtype=self._dtype).reshape(-1)
             if fq_vec.shape != (self.d_in,):
                 raise ValueError(
                     f"feedback_query must have shape ({self.d_in},), "
@@ -910,46 +1127,52 @@ class RelationGNN:
             neg = self._validate_indices(feedback_neg or [], "feedback_neg")
             if set(pos.tolist()) & set(neg.tolist()):
                 raise ValueError("doc in both feedback_pos and feedback_neg")
-            fq_pre = fq_vec @ p["W_in"]
-            fq_raw = fq_pre @ p["W_q"] if cfg.query_adapter else fq_pre
+            fq_pre = fq_vec @ self._cast(p["W_in"])
+            fq_raw = (fq_pre @ self._cast(p["W_q"])
+                      if cfg.query_adapter else fq_pre)
             fq_norm = np.linalg.norm(fq_raw)
             fq = (fq_raw / fq_norm if fq_norm > _NORM_EPS
                   else np.zeros_like(fq_raw))
             f_docs = np.concatenate([pos, neg])
             f_labels = np.concatenate([np.ones(len(pos)),
-                                       -np.ones(len(neg))])
-            f_weights = np.empty(len(f_docs))
+                                       -np.ones(len(neg))]).astype(
+                                           self._dtype, copy=False)
+            f_weights = np.empty(len(f_docs), dtype=self._dtype)
             if len(pos) and len(neg):
                 f_weights[:len(pos)] = 0.5 / len(pos)
                 f_weights[len(pos):] = 0.5 / len(neg)
             else:
                 f_weights[:] = 1.0 / len(f_docs)
             f_cos = z[f_docs] @ fq
-            f_inter = np.sum(z[f_docs] * fq[None, :] * p["W_fb"][None, :],
-                             axis=1) + p["b_fb"][0]
+            f_inter = np.sum(
+                z[f_docs] * fq[None, :] * self._cast(p["W_fb"])[None, :],
+                axis=1) + float(p["b_fb"][0])
             f_scores = scale * f_cos + f_inter + bias
             w_fb_loss = cfg.feedback_weight
             loss += w_fb_loss * float(np.sum(
-                f_weights * np.logaddexp(0.0, -f_labels * f_scores)))
+                f_weights * np.logaddexp(0.0, -f_labels * f_scores),
+                dtype=np.float64))
             df = (w_fb_loss * f_weights
                   * _sigmoid(-f_labels * f_scores) * (-f_labels))
-            grads["log_scale"] += np.array(
-                [np.sum(df * (f_scores - bias - f_inter))])
-            grads["bias"] += np.array([np.sum(df)])
+            grads["log_scale"] += np.array([np.sum(
+                df * (f_scores - bias - f_inter), dtype=np.float64)])
+            grads["bias"] += np.array([np.sum(df, dtype=np.float64)])
             grads["W_fb"] = grads["W_fb"] + np.sum(
                 df[:, None] * fq[None, :] * z[f_docs], axis=0)
-            grads["b_fb"] = grads["b_fb"] + np.array([np.sum(df)])
+            grads["b_fb"] = grads["b_fb"] + np.array(
+                [np.sum(df, dtype=np.float64)])
+            w_fb = self._cast(p["W_fb"])
             np.add.at(dz, f_docs, df[:, None] * (
-                scale * fq[None, :] + p["W_fb"][None, :] * fq[None, :]))
+                scale * fq[None, :] + w_fb[None, :] * fq[None, :]))
             dfq = np.sum(df[:, None] * (
-                scale * z[f_docs] + p["W_fb"][None, :] * z[f_docs]), axis=0)
+                scale * z[f_docs] + w_fb[None, :] * z[f_docs]), axis=0)
             if fq_norm > _NORM_EPS:
                 dfq_raw = (dfq - fq * float(dfq @ fq)) / fq_norm
                 if cfg.query_adapter:
                     grads["W_q"] = grads.get(
                         "W_q", np.zeros_like(p["W_q"])) + np.outer(
                             fq_pre, dfq_raw)
-                    dfq_raw = dfq_raw @ p["W_q"].T
+                    dfq_raw = dfq_raw @ self._cast(p["W_q"]).T
                 grads["_feedback_W_in"] = np.outer(fq_vec, dfq_raw)
 
         # Category-prediction head (multi-task) on the *unnormalised*
@@ -964,19 +1187,21 @@ class RelationGNN:
             cat_docs = anchor_idx[self.doc_labels[anchor_idx] >= 0]
             if len(cat_docs):
                 raw_docs = cache["raw"][cat_docs]
-                logits = raw_docs @ p["W_cat"]
+                logits = raw_docs @ self._cast(p["W_cat"])
                 logits -= logits.max(axis=1, keepdims=True)
                 probs = np.exp(logits)
                 probs /= probs.sum(axis=1, keepdims=True)
                 labels_cat = self.doc_labels[cat_docs]
-                loss += cfg.category_weight * float(
-                    -np.mean(np.log(np.maximum(
-                        probs[np.arange(len(cat_docs)), labels_cat], 1e-12))))
+                loss += cfg.category_weight * float(-np.mean(
+                    np.log(np.maximum(
+                        probs[np.arange(len(cat_docs)), labels_cat], 1e-12)),
+                    dtype=np.float64))
                 dlogits = probs.copy()
                 dlogits[np.arange(len(cat_docs)), labels_cat] -= 1.0
                 dlogits *= cfg.category_weight / len(cat_docs)
                 grads["W_cat"] = raw_docs.T @ dlogits
-                np.add.at(draw_extra, cat_docs, dlogits @ p["W_cat"].T)
+                np.add.at(draw_extra, cat_docs,
+                          dlogits @ self._cast(p["W_cat"]).T)
 
         # Backprop through document normalisation (zero rows: no grad).
         raw, norms, safe = cache["raw"], cache["norms"], cache["safe"]
@@ -998,7 +1223,7 @@ class RelationGNN:
             dact = (1.0 - cfg.teleport) * dhidden
             dpre = dact * (1.0 - lc["act"] ** 2)
             grads[f"W_{layer}"] = lc["messages"].T @ dpre
-            dmessages = dpre @ p[f"W_{layer}"].T
+            dmessages = dpre @ cache["weights"][layer].T
             dprev = np.zeros_like(dhidden)
             for r, edges in enumerate(self._rel_edges):
                 if edges is None:
@@ -1025,7 +1250,8 @@ class RelationGNN:
         grads["gates"] = grad_gates
         grads["doc_emb"] = (cfg.doc_emb_scale * dh0[:self.n_docs]
                             if cfg.use_doc_emb
-                            else np.zeros_like(p["doc_emb"]))
+                            else np.zeros_like(p["doc_emb"],
+                                               dtype=self._dtype))
         if len(frozen_rows):
             grads["doc_emb"][frozen_rows] = 0.0
         grads["W_in"] = self.X.T @ dh0
@@ -1037,7 +1263,7 @@ class RelationGNN:
         if dq_raw is not None and qf is not None:
             if cfg.query_adapter:
                 grads["W_q"] = grads["W_q"] + q_pre.T @ dq_raw
-                dq_raw = dq_raw @ p["W_q"].T
+                dq_raw = dq_raw @ self._cast(p["W_q"]).T
             grads["W_in"] += qf.T @ dq_raw
         return loss, grads
 
@@ -1074,8 +1300,9 @@ class RelationGNN:
     def fit(self, train_pairs: list[tuple[int, int]],
             forbidden_pairs: list[tuple[int, int]] | None = None,
             query_features: np.ndarray | None = None,
-            log=None,
-            anchor_indices: list[int] | np.ndarray | None = None) -> list[dict]:
+            log: Callable[[str], None] | None = None,
+            anchor_indices: list[int] | np.ndarray | None = None
+    ) -> list[dict[str, Any]]:
         """Train on known fact edges; judged pairs stay untouched.
 
         ``forbidden_pairs`` (held-out judged links) are excluded from
@@ -1205,7 +1432,8 @@ class RelationGNN:
     # ------------------------------------------- attention + feedback tune
     def fit_attention(self, query_features: np.ndarray,
                       anchor_indices: np.ndarray,
-                      steps: int = 200, lr: float = 0.05) -> dict:
+                      steps: int = 200,
+                      lr: float = 0.05) -> dict[str, Any]:
         """Train query-conditioned relation attention (W_att/b_att).
 
         Relation-specific doc embeddings are frozen; only the attention
@@ -1222,7 +1450,7 @@ class RelationGNN:
         if steps < 1 or lr <= 0:
             raise ValueError("fit_attention needs steps >= 1 and lr > 0")
         owners = self._validate_indices(anchor_indices, "anchor_indices")
-        qf = np.asarray(query_features, dtype=np.float64)
+        qf = np.asarray(query_features, dtype=self._dtype)
         if qf.ndim != 2 or qf.shape[1] != self.d_in:
             raise ValueError(
                 f"query_features must have shape (n, {self.d_in}), "
@@ -1242,7 +1470,8 @@ class RelationGNN:
         if not names or len(owners) == 0:
             return {"trained": False}
         rel_idx = [self.relation_names.index(n) for n in names]
-        z_rel = np.stack([rel_embs[n] for n in names]).astype(np.float64)
+        z_rel = np.stack([rel_embs[n] for n in names]).astype(
+            self._dtype, copy=False)
         # Query projection computed once; normalised as at inference.
         q, _, _ = _safe_normalise_rows(self._project_query(qf_rows))
         scale = float(np.exp(np.clip(self.params["log_scale"][0],
@@ -1252,8 +1481,8 @@ class RelationGNN:
                             for r in range(len(names))], axis=1)
 
         def _alpha() -> np.ndarray:
-            logits = q @ self.params["W_att"][:, rel_idx] \
-                + self.params["b_att"][rel_idx]
+            logits = (q @ self._cast(self.params["W_att"])[:, rel_idx]
+                      + self._cast(self.params["b_att"])[rel_idx])
             logits = logits - logits.max(axis=1, keepdims=True)
             exp = np.exp(logits)
             return exp / exp.sum(axis=1, keepdims=True)
@@ -1266,8 +1495,10 @@ class RelationGNN:
             s_neg = scale * np.sum(alpha * cos_neg, axis=1) + bias
             scores = np.concatenate([s_pos, s_neg])
             labels = np.concatenate([np.ones(len(owners)),
-                                     -np.ones(len(owners))])
-            return float(np.mean(np.logaddexp(0.0, -labels * scores)))
+                                     -np.ones(len(owners))]).astype(
+                                         self._dtype, copy=False)
+            return float(np.mean(np.logaddexp(0.0, -labels * scores),
+                                 dtype=np.float64))
 
         eval_owners, eval_negs = self._sample_anchor_negatives(
             owners, self._forbidden_pairs,
@@ -1291,8 +1522,10 @@ class RelationGNN:
             s_neg = scale * np.sum(alpha * cos_neg, axis=1) + bias
             scores = np.concatenate([s_pos, s_neg])
             labels = np.concatenate([np.ones(len(owners)),
-                                     -np.ones(len(owners))])
-            loss = float(np.mean(np.logaddexp(0.0, -labels * scores)))
+                                     -np.ones(len(owners))]).astype(
+                                         self._dtype, copy=False)
+            loss = float(np.mean(np.logaddexp(0.0, -labels * scores),
+                                 dtype=np.float64))
             d = _sigmoid(-labels * scores) * (-labels) / len(scores)
             dalpha = scale * (d[:len(owners), None] * cos_pos
                               + d[len(owners):, None] * cos_neg)
@@ -1324,19 +1557,23 @@ class RelationGNN:
         under the canonical score — the finetune rollback criterion."""
         scores = self.score_query_docs(
             query_feature, np.concatenate([pos, neg]))
-        labels = np.concatenate([np.ones(len(pos)), -np.ones(len(neg))])
-        weights = np.empty(len(labels))
+        labels = np.concatenate([np.ones(len(pos)),
+                                 -np.ones(len(neg))]).astype(
+                                     self._dtype, copy=False)
+        weights = np.empty(len(labels), dtype=self._dtype)
         if len(pos) and len(neg):
             weights[:len(pos)] = 0.5 / len(pos)
             weights[len(pos):] = 0.5 / len(neg)
         else:
             weights[:] = 1.0 / len(labels)
         return self.config.feedback_weight * float(np.sum(
-            weights * np.logaddexp(0.0, -labels * scores)))
+            weights * np.logaddexp(0.0, -labels * scores),
+            dtype=np.float64))
 
     def finetune_feedback(self, query_feature: np.ndarray,
                           used: list[int], rejected: list[int],
-                          steps: int = 25, lr: float = 0.02) -> dict:
+                          steps: int = 25,
+                          lr: float = 0.02) -> dict[str, Any]:
         """Incremental GNN fine-tune from one learn() feedback event.
 
         Plain SGD with global-norm clipping — not Adam, whose

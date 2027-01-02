@@ -20,14 +20,21 @@ agent that installs the skill:
 from __future__ import annotations
 
 import contextlib
+import http.client
 import json
 import os
 import re
 import tempfile
 import urllib.parse
 import urllib.request
+from collections.abc import Callable
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import IO, Any
+
+# Injected fetchers (tests / alternate transports) return raw bytes,
+# or str for convenience; both are normalised before use.
+Fetcher = Callable[[str], "bytes | str"]
 
 from .ingest_feedback import confirmation_ok
 
@@ -44,7 +51,7 @@ LEARNING_TRACKS: dict[str, str] = {
 
 # Well-known starting points when the API is unreachable.  Names only —
 # statistics are fetched live or reported unknown, never invented.
-SEED_REPOS = [
+SEED_REPOS: list[str] = [
     "langchain-ai/langchain", "langchain-ai/langgraph",
     "microsoft/autogen", "crewAIInc/crewAI", "openai/openai-agents-python",
     "run-llama/llama_index", "mem0ai/mem0", "getzep/graphiti",
@@ -61,7 +68,7 @@ _OK_LICENCES = {"MIT", "Apache-2.0", "BSD-2-Clause", "BSD-3-Clause",
 _ALLOWED_HOSTS = {"api.github.com", "raw.githubusercontent.com"}
 
 
-def _number(value, default: float = 0.0) -> float:
+def _number(value: Any, default: float = 0.0) -> float:
     if isinstance(value, bool):
         return default
     try:
@@ -70,8 +77,10 @@ def _number(value, default: float = 0.0) -> float:
         return default
 
 
-def should_learn(profile: dict, *, days_since_last_round: float | None = None,
-                 new_domain: bool = False, cadence_days: float = 7.0) -> dict:
+def should_learn(profile: dict[str, Any], *,
+                 days_since_last_round: float | None = None,
+                 new_domain: bool = False,
+                 cadence_days: float = 7.0) -> dict[str, Any]:
     """Conditional trigger for a GitHub learning round.
 
     ``days_since_last_round=None`` means "unknown", not "never ran": it
@@ -86,7 +95,7 @@ def should_learn(profile: dict, *, days_since_last_round: float | None = None,
     cadence = _number(cadence_days, 7.0)
     if cadence <= 0:
         cadence = 7.0
-    reasons = []
+    reasons: list[str] = []
     if maturity < 40:
         reasons.append(f"maturity {maturity:.0f}/100 is low — seed material "
                        "plus GitHub learning accelerates day-one usefulness")
@@ -109,7 +118,7 @@ def should_learn(profile: dict, *, days_since_last_round: float | None = None,
                            "report learned/verified/connected/still-missing"]}
 
 
-def score_repo(repo: dict) -> dict:
+def score_repo(repo: dict[str, Any]) -> dict[str, Any]:
     """0-100 adoption score; >=60 adopt, below reject (originator's rule).
 
     Adoption additionally requires a whitelisted licence and a live repo:
@@ -124,6 +133,7 @@ def score_repo(repo: dict) -> dict:
     if licence in _OK_LICENCES:
         score += 20
     pushed = repo.get("pushed_at") or ""
+    age_days: int | None
     try:
         age_days = (datetime.now(timezone.utc)
                     - datetime.fromisoformat(
@@ -151,7 +161,8 @@ def _capability_id(value: str) -> str:
     return re.sub(r"[-_\s]+", "-", str(value).strip().lower()).strip("-")
 
 
-def audit_repo(repo: dict, known_capabilities: list[str] | None = None) -> dict:
+def audit_repo(repo: dict[str, Any],
+               known_capabilities: list[str] | None = None) -> dict[str, Any]:
     """Pre-learning audit: licence, activity, capability duplication.
 
     Capability dedupe is by explicit id, never substring: a known
@@ -162,7 +173,7 @@ def audit_repo(repo: dict, known_capabilities: list[str] | None = None) -> dict:
     if not isinstance(repo, dict):
         repo = {}
     scored = score_repo(repo)
-    problems = []
+    problems: list[str] = []
     if repo.get("archived"):
         problems.append("archived repository")
     licence = scored["licence"]
@@ -188,7 +199,10 @@ def audit_repo(repo: dict, known_capabilities: list[str] | None = None) -> dict:
 class _RestrictedRedirectHandler(urllib.request.HTTPRedirectHandler):
     """Refuse redirects that leave the GitHub API/raw hosts (item 39)."""
 
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
+    def redirect_request(self, req: urllib.request.Request,
+                         fp: IO[bytes], code: int, msg: str,
+                         headers: http.client.HTTPMessage,
+                         newurl: str) -> urllib.request.Request | None:
         _validate_github_url(newurl)
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
@@ -200,7 +214,8 @@ def _validate_github_url(url: str) -> None:
         raise ValueError(f"refusing non-GitHub URL: {parts.hostname!r}")
 
 
-def _open_github(url: str, headers: dict, timeout: float = 20):
+def _open_github(url: str, headers: dict[str, str],
+                 timeout: float = 20) -> http.client.HTTPResponse:
     _validate_github_url(url)
     opener = urllib.request.build_opener(_RestrictedRedirectHandler())
     request = urllib.request.Request(url, headers=headers)
@@ -208,7 +223,7 @@ def _open_github(url: str, headers: dict, timeout: float = 20):
 
 
 def search_github(track: str, *, limit: int = 10, token: str | None = None,
-                  fetcher=None) -> dict:
+                  fetcher: Fetcher | None = None) -> dict[str, Any]:
     """Search a learning track via the public GitHub API (token optional).
 
     ``track`` must be a known learning track (this is not an open proxy to
@@ -234,7 +249,8 @@ def search_github(track: str, *, limit: int = 10, token: str | None = None,
 
     def fetch(u: str) -> bytes:
         if fetcher is not None:
-            return fetcher(u)
+            data = fetcher(u)
+            return data.encode() if isinstance(data, str) else data
         with _open_github(u, headers) as response:
             return response.read(1024 * 1024)
 
@@ -243,7 +259,11 @@ def search_github(track: str, *, limit: int = 10, token: str | None = None,
         repos = payload.get("items", []) if isinstance(payload, dict) else []
         return {"track": track, "query": query, "online": True,
                 "results": [audit_repo(r) for r in repos]}
-    except Exception as exc:  # offline / rate-limited: honest fallback
+    except (OSError, ValueError, TypeError,
+            http.client.HTTPException) as exc:
+        # Narrowed (review4): network/HTTP failures (URLError and
+        # HTTPError are OSError; timeouts too) and malformed payloads
+        # fall back honestly; programming errors now surface.
         return {"track": track, "query": query, "online": False,
                 "error": type(exc).__name__,
                 "results": [{"repo": name, "score": None, "adopt": None,
@@ -252,9 +272,9 @@ def search_github(track: str, *, limit: int = 10, token: str | None = None,
                             for name in SEED_REPOS[:limit]]}
 
 
-def plan_learning(profile: dict, *, rounds: int = 5,
+def plan_learning(profile: dict[str, Any], *, rounds: int = 5,
                   days_since_last_round: float | None = None,
-                  new_domain: bool = False) -> dict:
+                  new_domain: bool = False) -> dict[str, Any]:
     """A bounded learning plan: conditions, tracks in rotation, guardrails.
 
     The schedule is structured data only — no shell/cron command strings
@@ -329,7 +349,7 @@ def _sanitise_untrusted(text: str) -> str:
     return redact_secrets("\n".join(kept))
 
 
-def _fetch_capped(url: str, fetcher=None) -> bytes:
+def _fetch_capped(url: str, fetcher: Fetcher | None = None) -> bytes:
     """Fetch at most _MAX_DOWNLOAD bytes (streaming, never unbounded).
 
     The URL — and every redirect hop — must stay on https://api.github.com
@@ -348,7 +368,7 @@ def _fetch_capped(url: str, fetcher=None) -> bytes:
 
 
 def ingest_repo_note(full_name: str, dest_dir: str | Path, *,
-                     fetcher=None, max_chars: int = 20000,
+                     fetcher: Fetcher | None = None, max_chars: int = 20000,
                      known_capabilities: list[str] | None = None,
                      state_dir: str | Path | None = None,
                      confirm_token: str | None = None) -> Path:
@@ -395,14 +415,17 @@ def ingest_repo_note(full_name: str, dest_dir: str | Path, *,
         raise ValueError(f"refusing suspicious default_branch: {branch!r}")
     branch_path = "/".join(urllib.parse.quote(part, safe="")
                            for part in branch.split("/"))
-    text = None
+    text: str | None = None
     last_error: Exception | None = None
     for readme in ("README.md", "README.rst"):
         url = (f"https://raw.githubusercontent.com/{full_name}/"
                f"{branch_path}/{readme}")
         try:
             raw = _fetch_capped(url, fetcher)
-        except Exception as exc:  # 404 etc.: try the next README name
+        except (OSError, ValueError,
+                http.client.HTTPException) as exc:
+            # Narrowed (review4): 404/network/redirect-refusal only;
+            # try the next README name, other errors propagate.
             last_error = exc
             continue
         decoded = raw.decode("utf-8", errors="ignore").strip()
@@ -416,7 +439,9 @@ def ingest_repo_note(full_name: str, dest_dir: str | Path, *,
             + (f" ({type(last_error).__name__})" if last_error else ""))
     try:
         body = _sanitise_untrusted(text)[:max_chars]
-    except Exception as exc:
+    except (TypeError, ValueError, re.error) as exc:
+        # Narrowed (review4) but still fail-closed: any redaction
+        # failure refuses the write rather than saving raw text.
         raise ValueError("secret redaction failed; refusing to write "
                          "unredacted external text") from exc
     dest = Path(dest_dir).expanduser()
@@ -440,14 +465,15 @@ def ingest_repo_note(full_name: str, dest_dir: str | Path, *,
     fd, tmp_name = tempfile.mkstemp(dir=dest, prefix=f".{path.name}.",
                                     suffix=".tmp")
     tmp_path = Path(tmp_name)
+    moved = False
     try:
         os.fchmod(fd, 0o600)
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
             handle.write(header + body + footer)
         os.replace(tmp_path, path)
-        tmp_path = None
+        moved = True
     finally:
-        if tmp_path is not None:
+        if not moved:
             with contextlib.suppress(OSError):
                 tmp_path.unlink()
     return path

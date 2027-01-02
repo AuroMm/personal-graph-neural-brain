@@ -17,6 +17,8 @@ from __future__ import annotations
 import json
 import os
 import sys
+from pathlib import Path
+from typing import Any, BinaryIO, TextIO
 
 from . import __version__
 from .ingest_feedback import (FACT_KINDS, clamp_top_k, confirmation_ok,
@@ -29,7 +31,7 @@ MAX_LINE_BYTES = 1_000_000
 # than a silent downgrade the client may not accept.
 SUPPORTED_PROTOCOL_VERSIONS = ("2024-11-05", "2025-03-26", "2025-06-18")
 
-TOOLS = [
+TOOLS: list[dict[str, Any]] = [
     {"name": "brain_context",
      "description": "Before acting on a task, get a cited context brief about "
                     "this person and their most relevant material.",
@@ -77,7 +79,7 @@ TOOLS = [
 
 
 def _brain() -> PersonalBrain:
-    sources = sources_from_env()
+    sources: list[str | Path] = list(sources_from_env())
     if not sources:
         raise RuntimeError(
             'set PGNR_SOURCES_JSON to a JSON array of source paths, '
@@ -85,24 +87,24 @@ def _brain() -> PersonalBrain:
     return PersonalBrain(sources, os.environ.get("PGNR_STATE", ".pgnr"))
 
 
-def _error(req_id, code: int, message: str) -> dict:
+def _error(req_id: Any, code: int, message: str) -> dict[str, Any]:
     return {"jsonrpc": "2.0", "id": req_id,
             "error": {"code": code, "message": message}}
 
 
-def _tool_error(message: str) -> dict:
+def _tool_error(message: str) -> dict[str, Any]:
     return {"content": [{"type": "text", "text": f"error: {message}"}],
             "isError": True}
 
 
-def _need_str(args: dict, field: str) -> str:
+def _need_str(args: dict[str, Any], field: str) -> str:
     value = args.get(field)
     if not isinstance(value, str) or not value.strip():
         raise ValueError(f"{field} must be a non-empty string")
     return value
 
 
-def _str_list(args: dict, field: str) -> list[str]:
+def _str_list(args: dict[str, Any], field: str) -> list[str]:
     value = args.get(field)
     if value is None:
         return []
@@ -112,7 +114,8 @@ def _str_list(args: dict, field: str) -> list[str]:
     return list(value)
 
 
-def _call_tool(brain: PersonalBrain, name, args) -> dict:
+def _call_tool(brain: PersonalBrain, name: Any,
+               args: Any) -> dict[str, Any]:
     """Dispatch one tool call; defaults identical to HTTP (item 35)."""
     if not isinstance(args, dict):
         return _tool_error("invalid arguments")
@@ -159,14 +162,15 @@ def _call_tool(brain: PersonalBrain, name, args) -> dict:
     except ValueError as exc:
         print(f"pgnr-mcp {name} rejected: {exc}", file=sys.stderr, flush=True)
         return _tool_error("invalid arguments")
-    except Exception as exc:  # keep server alive; never echo internals
+    except Exception as exc:  # noqa: BLE001 - boundary: keep server
+        # alive, never echo internals to the client
         print(f"pgnr-mcp {name} failed: {type(exc).__name__}: {exc}",
               file=sys.stderr, flush=True)
         return _tool_error("tool failed")
     return {"content": [{"type": "text", "text": text}], "isError": False}
 
 
-def handle(brain: PersonalBrain, request) -> dict | None:
+def handle(brain: PersonalBrain, request: Any) -> dict[str, Any] | None:
     """Handle one JSON-RPC request object (batch arrays are refused)."""
     if not isinstance(request, dict):
         return _error(None, -32600, "invalid request")
@@ -184,7 +188,8 @@ def handle(brain: PersonalBrain, request) -> dict | None:
             return _error(req_id, -32602,
                           f"unsupported protocol version; supported: "
                           f"{list(SUPPORTED_PROTOCOL_VERSIONS)}")
-        result = {"protocolVersion": requested or SUPPORTED_PROTOCOL_VERSIONS[-1],
+        result: dict[str, Any] = {
+            "protocolVersion": requested or SUPPORTED_PROTOCOL_VERSIONS[-1],
                   "capabilities": {"tools": {}},
                   "serverInfo": {"name": "pgnr-personal-brain",
                                  "version": __version__}}
@@ -203,7 +208,7 @@ def handle(brain: PersonalBrain, request) -> dict | None:
     return {"jsonrpc": "2.0", "id": req_id, "result": result}
 
 
-def _readline_capped(stream) -> bytes | None:
+def _readline_capped(stream: BinaryIO) -> bytes | None:
     """Read one line up to MAX_LINE_BYTES; None at EOF.
 
     An over-long line is drained to its newline and returned truncated
@@ -222,7 +227,8 @@ def _readline_capped(stream) -> bytes | None:
     return line
 
 
-def main(stdin=None, stdout=None) -> int:
+def main(stdin: BinaryIO | None = None,
+         stdout: TextIO | None = None) -> int:
     brain = _brain()
     stream = stdin if stdin is not None else sys.stdin.buffer
     out = stdout if stdout is not None else sys.stdout
@@ -233,6 +239,7 @@ def main(stdin=None, stdout=None) -> int:
         line = raw.strip()
         if not line:
             continue
+        response: dict[str, Any] | None
         if len(line) > MAX_LINE_BYTES:
             response = _error(None, -32600, "invalid request: line too long")
         else:

@@ -15,12 +15,17 @@ import secrets
 import shutil
 import tempfile
 import time
-from datetime import datetime, timezone
 from collections import Counter
+from datetime import datetime, timezone
 from pathlib import Path
+from typing import TYPE_CHECKING, Any
 
 from .intelligence import extract_decisions
 from .pipeline import tokenise
+
+if TYPE_CHECKING:  # runtime import would cycle via personal.py
+    from .corpus import Document
+    from .personal import PersonalBrain
 
 _TS = "%Y-%m-%d %H:%M:%S"
 
@@ -51,7 +56,7 @@ def _parse_ts(value: str | None) -> float | None:
     return parsed.timestamp()
 
 
-def _md_escape(text) -> str:
+def _md_escape(text: Any) -> str:
     """Escape user/corpus text for Markdown tables and lists.
 
     Newlines would break table rows; ``|`` breaks columns; raw HTML
@@ -64,18 +69,18 @@ def _md_escape(text) -> str:
             .replace("[", "\\[").replace("]", "\\]"))
 
 
-def _is_skill_doc(doc) -> bool:
+def _is_skill_doc(doc: Document) -> bool:
     label = doc.label.lower()
     return ("skill" in label or "技能" in label
             or "/skills/" in doc.doc_id or "seed-skills" in doc.doc_id)
 
 
-def _active_facts(brain) -> list[dict]:
+def _active_facts(brain: PersonalBrain) -> list[dict[str, Any]]:
     """Current beliefs only: superseded facts are history, not beliefs."""
     return [f for f in brain.state["facts"] if not f.get("superseded_by")]
 
 
-def _category_distribution(brain) -> list[dict]:
+def _category_distribution(brain: PersonalBrain) -> list[dict[str, Any]]:
     counts = Counter(d.label for d in brain.documents)
     total = max(len(brain.documents), 1)
     return [{"category": label, "documents": n, "share": round(n / total, 3)}
@@ -83,7 +88,7 @@ def _category_distribution(brain) -> list[dict]:
 
 
 # --------------------------------------------------------------------- scan
-def scan(brain) -> dict:
+def scan(brain: PersonalBrain) -> dict[str, Any]:
     """Cognitive check-up （认知体检）: what the brain holds, and its shape.
 
     Stable preferences are explicit facts only — inference never gets
@@ -143,7 +148,7 @@ def scan(brain) -> dict:
     return report
 
 
-def _scan_markdown(r: dict) -> str:
+def _scan_markdown(r: dict[str, Any]) -> str:
     m = r["maturity"]
     lines = ["# Brain Scan · 认知体检", "",
              f"生成于 {r['generated_at']} · 文档 {r['documents']} 篇 · "
@@ -194,7 +199,8 @@ def _scan_markdown(r: dict) -> str:
 
 
 # ------------------------------------------------------------------- growth
-def _maturity_with(brain, *, facts: int, feedback: int) -> float:
+def _maturity_with(brain: PersonalBrain, *, facts: int,
+                   feedback: int) -> float:
     """Maturity score as if only *facts*/*feedback* had happened yet.
 
     Reuses PersonalBrain._maturity itself (single source of truth for
@@ -208,13 +214,13 @@ def _maturity_with(brain, *, facts: int, feedback: int) -> float:
     try:
         state["interactions"] = feedback
         state["facts"] = list(saved_facts or [])[:facts]
-        return brain._maturity()["score"]
+        return float(brain._maturity()["score"])
     finally:
         state["interactions"] = saved_interactions
         state["facts"] = saved_facts
 
 
-def growth(brain, *, days: int = 30) -> dict:
+def growth(brain: PersonalBrain, *, days: int = 30) -> dict[str, Any]:
     """Period diff from fact/feedback/audit timestamps in state.
 
     With no history before the window (a young brain), this honestly
@@ -244,7 +250,7 @@ def growth(brain, *, days: int = 30) -> dict:
     # Interactions and feedback events are different counters; deriving
     # one from the other fabricates history.  Report feedback-before
     # (measured) and leave interactions-before unknown (None).
-    interactions_before = None
+    interactions_before: int | None = None
     created = _parse_ts(brain.state.get("created_at"))
     baseline = (facts_before == 0 and feedback_before == 0
                 and (created is None or created >= cutoff))
@@ -278,7 +284,7 @@ def growth(brain, *, days: int = 30) -> dict:
     return report
 
 
-def _growth_markdown(r: dict) -> str:
+def _growth_markdown(r: dict[str, Any]) -> str:
     lines = [f"# 成长日志 · 最近 {r['window_days']} 天", "",
              f"生成于 {r['generated_at']} · 大脑创建于 {r['brain_created_at']}"]
     if r["baseline"]:
@@ -322,7 +328,7 @@ _SUPPORT_STOPWORDS = {
 }
 
 
-def _support_terms(text: str) -> set:
+def _support_terms(text: str) -> set[str]:
     # Drop CJK trigrams (they triple-count one word) and stopwords, so
     # overlap counts distinct roots, not n-gram echoes.
     return {t for t in tokenise(text)
@@ -330,7 +336,8 @@ def _support_terms(text: str) -> set:
             and not (len(t) == 3 and "\u4e00" <= t[0] <= "\u9fff")}
 
 
-def _supporting_doc(brain, text: str, inverted: dict) -> str | None:
+def _supporting_doc(brain: PersonalBrain, text: str,
+                    inverted: dict[str, list[int]]) -> str | None:
     """Best corpus doc sharing vocabulary with a fact, or None.
 
     Cited as supporting evidence only — the fact itself, with its id
@@ -341,7 +348,7 @@ def _supporting_doc(brain, text: str, inverted: dict) -> str | None:
     terms = _support_terms(text)
     if not terms:
         return None
-    overlap: Counter = Counter()
+    overlap: Counter[int] = Counter()
     for term in terms:
         for pos in inverted.get(term, ()):
             overlap[pos] += 1
@@ -354,7 +361,7 @@ def _supporting_doc(brain, text: str, inverted: dict) -> str | None:
     return None
 
 
-def owner_model(brain) -> dict:
+def owner_model(brain: PersonalBrain) -> dict[str, Any]:
     """One-page model of the owner: 项目 / 偏好 / 禁忌 / 口吻.
 
     Explicit facts lead, each with confidence and evidence; category and
@@ -366,7 +373,8 @@ def owner_model(brain) -> dict:
         for term in _support_terms(d.title + " " + " ".join(d.headings)
                                    + " " + d.text[:2000]):
             inverted.setdefault(term, []).append(pos)
-    sections: dict[str, list[dict]] = {key: [] for key, _, _ in _SECTIONS}
+    sections: dict[str, list[dict[str, Any]]] = {
+        key: [] for key, _, _ in _SECTIONS}
     kind_to_section = {kind: key for key, _, kinds in _SECTIONS for kind in kinds}
     for fact in sorted(_active_facts(brain),
                        key=lambda f: (-f["evidence"], -f["confidence"])):
@@ -432,7 +440,7 @@ def owner_model(brain) -> dict:
     return report
 
 
-def _owner_markdown(r: dict) -> str:
+def _owner_markdown(r: dict[str, Any]) -> str:
     lines = ["# 主人模型", "",
              f"生成于 {r['generated_at']} · 成熟度 {r['maturity']['score']}/100"
              f"（{r['maturity']['stage']}）· 显式事实优先，推断均已标注", ""]
@@ -457,7 +465,8 @@ def _owner_markdown(r: dict) -> str:
 
 
 # ------------------------------------------------------------------- doctor
-def doctor_e2e(brain, *, keep: bool = False) -> dict:
+def doctor_e2e(brain: PersonalBrain, *,
+               keep: bool = False) -> dict[str, Any]:
     """End-to-end loop proof on an isolated temporary state.
 
     Writes a probe memory into a throwaway brain over the real sources
@@ -470,7 +479,7 @@ def doctor_e2e(brain, *, keep: bool = False) -> dict:
     """
     from .personal import PersonalBrain  # lazy: avoid import cycle
 
-    def state_snapshot() -> dict:
+    def state_snapshot() -> dict[str, str]:
         root = Path(brain.state_dir)
         if not root.exists():
             return {}
@@ -481,15 +490,15 @@ def doctor_e2e(brain, *, keep: bool = False) -> dict:
     real_snapshot_before = state_snapshot()
     token = f"pgnrprobe{secrets.token_hex(4)}"
     tmp = Path(tempfile.mkdtemp(prefix="pgnr-doctor-"))
-    steps: list[dict] = []
+    steps: list[dict[str, Any]] = []
 
     def record(step: str, ok: bool, detail: str) -> bool:
         steps.append({"step": step, "ok": bool(ok), "detail": detail})
         return bool(ok)
 
-    probe_brain = None
-    probe_doc_id = None
-    sampled = None
+    probe_brain: PersonalBrain | None = None
+    probe_doc_id: str | None = None
+    sampled: int | None = None
     try:
         probe_dir = tmp / "probe"
         probe_dir.mkdir()
@@ -504,14 +513,15 @@ def doctor_e2e(brain, *, keep: bool = False) -> dict:
                 f"# {topic}\n\nNotes about {topic}, unrelated to the probe, "
                 "kept as ranking distractors for the doctor self-check.\n",
                 encoding="utf-8")
-        sources = [*brain.sources, str(probe_dir)]
+        sources: list[str | Path] = [*brain.sources, str(probe_dir)]
         if len(brain.documents) > 60:
             # Stratified sample written to the temp dir: full retraining
             # a thousand-document brain makes doctor time out.
-            by_label: dict[str, list] = {}
+            by_label: dict[str, list[Document]] = {}
             for d in brain.documents:
                 by_label.setdefault(d.label, []).append(d)
-            chosen, round_no = [], 0
+            chosen: list[Document] = []
+            round_no = 0
             while len(chosen) < 60:
                 progressed = False
                 for label in sorted(by_label):
@@ -545,7 +555,9 @@ def doctor_e2e(brain, *, keep: bool = False) -> dict:
                    (tmp / "state" / "brain_state.json").exists()
                    and fact["id"] in {f["id"] for f in probe_brain.state["facts"]},
                    f"fact {fact['id']} in isolated state {tmp / 'state'}")
-        except Exception as exc:  # noqa: BLE001 - report, don't crash doctor
+        except Exception as exc:  # noqa: BLE001 - doctor boundary:
+            # each step reports its failure instead of crashing the
+            # whole self-check; broad on purpose, detail stays local.
             record("write test memory", False, repr(exc))
 
         if probe_brain is not None and probe_doc_id:

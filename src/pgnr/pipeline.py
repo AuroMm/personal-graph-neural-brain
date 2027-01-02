@@ -45,8 +45,10 @@ import random
 import re
 import time
 from collections import Counter, OrderedDict, defaultdict
+from collections.abc import Callable, Iterable
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 from scipy.sparse import csr_matrix, diags, hstack
@@ -94,7 +96,8 @@ def tokenise(text: str) -> list[str]:
     return tokens
 
 
-def _word_tokenizer(text):
+def _word_tokenizer(
+        text: str | list[str] | tuple[str, ...]) -> list[str]:
     """TfidfVectorizer tokenizer accepting raw text or pre-tokenised lists.
 
     Pre-tokenised input lets ``_fit`` reuse the incremental token cache
@@ -106,7 +109,7 @@ def _word_tokenizer(text):
     return tokenise(text)
 
 
-def _json_default(obj):
+def _json_default(obj: Any) -> Any:
     if isinstance(obj, np.generic):
         return obj.item()
     if isinstance(obj, np.ndarray):
@@ -127,12 +130,60 @@ def _atomic_write_text(path: Path, text: str) -> None:
             fh.flush()
             os.fsync(fh.fileno())
         os.replace(tmp, path)
-    except BaseException:
+    except Exception:
         try:
             os.unlink(tmp)
         except OSError:
             pass
         raise
+
+
+def _is_empty_vocabulary_error(exc: ValueError) -> bool:
+    """sklearn's empty-vocabulary failures — the only TfidfVectorizer
+    ValueErrors the fit may swallow (anything else is a real bug and
+    must surface, not silently zero the text signal)."""
+    message = str(exc).lower()
+    return ("empty vocabulary" in message
+            or "no terms remain" in message
+            or "after pruning" in message)
+
+
+def similar_pairs_topk(doc_emb: np.ndarray, top_k: int = 3,
+                       threshold: float = 0.5,
+                       block_size: int = 512) -> set[tuple[int, int]]:
+    """Exact top-k cosine neighbours per document, block by block.
+
+    ANN-style blocked search: only one ``block_size x nd`` similarity
+    slab exists at a time (block shrinks so the slab stays under
+    ~8M floats), never the ``nd x nd`` matrix — memory is
+    O(block * nd), not O(nd^2).  Selection is exact top-k (argpartition
+    per row, self excluded, strict ``> threshold``), semantically
+    identical to scanning the full matrix; pairs are undirected
+    ``(min, max)``.  ``doc_emb`` rows are assumed L2-normalised.
+    """
+    nd = int(doc_emb.shape[0])
+    pairs: set[tuple[int, int]] = set()
+    if nd <= 2 or top_k < 1:
+        return pairs
+    emb = np.asarray(doc_emb, dtype=np.float32)
+    k = min(int(top_k), nd)
+    block = max(1, min(int(block_size), 8_000_000 // max(nd, 1)))
+    for start in range(0, nd, block):
+        stop = min(start + block, nd)
+        sim = emb[start:stop] @ emb.T
+        rows = np.arange(stop - start)
+        sim[rows, start + rows] = -np.inf  # never its own neighbour
+        # Partition from the top end: no negated copy of the slab.
+        # (Ties exactly at the k boundary break arbitrarily, as with
+        # any argpartition top-k; values selected are exact.)
+        cand = np.argpartition(sim, nd - k, axis=1)[:, nd - k:]
+        cand_sim = np.take_along_axis(sim, cand, axis=1)
+        hit_rows, hit_cols = np.nonzero(cand_sim > threshold)
+        for r, c in zip(hit_rows.tolist(), cand[hit_rows, hit_cols].tolist()):
+            i = start + r
+            if i != c:
+                pairs.add((min(i, c), max(i, c)))
+    return pairs
 
 
 def rank_normalise(scores: np.ndarray) -> np.ndarray:
@@ -162,7 +213,8 @@ def rank_normalise(scores: np.ndarray) -> np.ndarray:
     return out.astype(np.float32)
 
 
-def retrieval_metrics(scores: np.ndarray, queries: np.ndarray, relevance: np.ndarray) -> dict:
+def retrieval_metrics(scores: np.ndarray, queries: np.ndarray,
+                      relevance: np.ndarray) -> dict[str, float | int]:
     """Hit@5, Hit@10, Precision@5 and MRR for the given query rows."""
     if len(queries) == 0 or scores.size == 0 or scores.shape[1] == 0:
         return {"Hit5": 0.0, "Hit10": 0.0, "P5": 0.0, "MRR": 0.0, "queries": 0}
@@ -225,19 +277,31 @@ class SearchConfig:
     gnn_dominant: bool = True   # gnn feature weight forced highest
     gnn_use_doc_emb: bool = True
     gnn_category_weight: float = 0.3
-    entity_merges: dict = field(default_factory=dict)  # alias -> canonical
+    entity_merges: dict[str, str] = field(default_factory=dict)  # alias -> canonical
     gnn_frozen_random: bool = False  # ablation: untrained random GNN
     # Query-anchor loss weight; 1.0 chosen on validation queries in the
     # ablation (0.0 collapses the query projection, see EVALUATION.md).
     gnn_anchor_weight: float = 1.0
+    # Inferred doc-doc-similar edges: exact blocked top-k neighbours
+    # (see similar_pairs_topk); block bounds the similarity slab.
+    similar_top_k: int = 3
+    similar_threshold: float = 0.5
+    similar_block_size: int = 512
+    # GNN compute dtype ("auto" = float32 on large graphs, exact
+    # float64 on small ones) and neighbour-sampling fanout cap
+    # (0 = off).  Passed through to GNNConfig.
+    gnn_compute_dtype: str = "auto"
+    gnn_max_neighbors_per_node: int = 0
 
 
 class GraphRetriever:
     """Fit the graph + text signals once; search configurations on top."""
 
-    def __init__(self, documents: list[Document], config: SearchConfig | None = None,
+    def __init__(self, documents: list[Document],
+                 config: SearchConfig | None = None,
                  cache_dir: str | Path | None = None,
-                 gnn_params: dict | None = None, train_gnn: bool = True):
+                 gnn_params: dict[str, np.ndarray] | None = None,
+                 train_gnn: bool = True) -> None:
         """``gnn_params`` loads saved RelationGNN weights instead of
         training; ``train_gnn=False`` builds the encoder untrained
         (inference path: never silently retrain at query time)."""
@@ -245,7 +309,8 @@ class GraphRetriever:
         self.config = config or SearchConfig()
         self._pretrained_gnn_params = gnn_params
         self._train_gnn = train_gnn
-        self._appnp_cache: dict = {}
+        self._appnp_cache: dict[tuple[int, float, int],
+                                tuple[csr_matrix, np.ndarray, float]] = {}
         self.cache_dir = Path(cache_dir) if cache_dir else None
         self.cache_stats = {"hits": 0, "misses": 0}
         self.nd = len(documents)
@@ -285,12 +350,17 @@ class GraphRetriever:
         self._tokenised_docs = tokenised_all[:nd]
         try:
             x_word = self.word_vec.fit_transform(tokenised_all)
-        except ValueError:  # empty vocabulary (e.g. single-letter docs)
+        except ValueError as exc:
+            if not _is_empty_vocabulary_error(exc):
+                raise
+            # Empty vocabulary (e.g. single-letter docs): no word signal.
             self.word_vec = None
             x_word = csr_matrix((nd + nc, 0), dtype=np.float32)
         try:
             x_char = self.char_vec.fit_transform(texts + chunks)
-        except ValueError:
+        except ValueError as exc:
+            if not _is_empty_vocabulary_error(exc):
+                raise
             self.char_vec = None
             x_char = csr_matrix((nd + nc, 0), dtype=np.float32)
         x_all = hstack([x_word, x_char]).tocsr()
@@ -458,20 +528,12 @@ class GraphRetriever:
         # presets, so text similarity can help propagation travel without
         # ever masquerading as an explicit cross-reference (fact edge).
         if nd > 2:
-            # Blockwise top-k: never materialise the nd x nd matrix, so
-            # large corpora stay within memory.
-            similar_pairs = set()
-            block = 512
-            for start in range(0, nd, block):
-                sim = self.doc_emb[start:start + block] @ self.doc_emb.T
-                for offset in range(sim.shape[0]):
-                    i = start + offset
-                    sim[offset, i] = -1
-                    k_sim = min(3, nd)
-                    cand = np.argpartition(-sim[offset], k_sim - 1)[:k_sim]
-                    for j in cand[np.argsort(-sim[offset][cand])]:
-                        if sim[offset, j] > 0.5:
-                            similar_pairs.add((min(i, int(j)), max(i, int(j))))
+            # Blocked exact top-k: never materialise the nd x nd
+            # matrix, so large corpora stay within memory.
+            similar_pairs = similar_pairs_topk(
+                self.doc_emb, top_k=cfg.similar_top_k,
+                threshold=cfg.similar_threshold,
+                block_size=cfg.similar_block_size)
             # Held-out fact pairs must not re-enter the graph disguised as
             # similarity edges — that would leak the judged links.
             held_out = ({(min(a, b), max(a, b)) for a, b in relevance_pairs}
@@ -734,7 +796,10 @@ class GraphRetriever:
                           anchor_weight=cfg.gnn_anchor_weight,
                           use_doc_emb=cfg.gnn_use_doc_emb,
                           category_weight=cfg.gnn_category_weight,
-                          max_edges_per_relation=max_edges),
+                          max_edges_per_relation=max_edges,
+                          compute_dtype=cfg.gnn_compute_dtype,
+                          max_neighbors_per_node=(
+                              cfg.gnn_max_neighbors_per_node)),
                 doc_labels=doc_labels)
             # Anchor/category heads train on training-side docs only:
             # judged (validation/test) documents are frozen in the GNN
@@ -759,7 +824,7 @@ class GraphRetriever:
                         anchor_idx)
             self.refresh_gnn_embeddings()
 
-    def load_gnn_params(self, params: dict) -> None:
+    def load_gnn_params(self, params: dict[str, Any]) -> None:
         """Load saved RelationGNN weights (shape-checked, no retraining)."""
         if getattr(self, "gnn", None) is None:
             raise ValueError("no GNN encoder to load weights into")
@@ -783,21 +848,24 @@ class GraphRetriever:
         self.gnn_node_emb = self.gnn.encode_nodes()
         self.gnn_relation_emb = self.gnn.relation_doc_embeddings()
 
-    def gnn_expand_query(self, text: str, top_k: int = 8) -> dict:
+    def gnn_expand_query(self, text: str,
+                         top_k: int = 8) -> dict[str, Any]:
         """Query expansion through GNN entity/person neighbours.
 
         Computes only the GNN signals it returns — not the full
         BM25/PRF/PPR/APPNP feature stack.
         """
         top_k = max(0, int(top_k))
-        out: dict = {"entities": [], "persons": [], "documents": []}
+        out: dict[str, list[Any]] = {"entities": [], "persons": [],
+                                     "documents": []}
         if top_k == 0 or getattr(self, "gnn", None) is None:
             return out
         query_emb = self._embed([text])
         q = self.gnn.encode_query(self._gnn_query_input(query_emb))[0]
         off = self.offsets
 
-        def top_items(sims, names, key):
+        def top_items(sims: np.ndarray, names: list[str],
+                      key: str) -> None:
             k = min(top_k, len(names))
             if not k:
                 return
@@ -826,6 +894,123 @@ class GraphRetriever:
         for idx in cand[np.argsort(-scores[cand])]:
             out["documents"].append(self.documents[int(idx)].doc_id)
         return out
+
+    # ------------------------------------------------- incremental edges
+    def _validate_doc_pairs(
+            self, pairs: Iterable[tuple[int, int]] | np.ndarray,
+            name: str) -> list[tuple[int, int]]:
+        arr = np.asarray(list(pairs), dtype=np.int64)
+        if arr.size == 0:
+            return []
+        if arr.ndim != 2 or arr.shape[1] != 2:
+            raise ValueError(f"{name} must have shape (n, 2), got {arr.shape}")
+        if arr.min() < 0 or arr.max() >= self.nd:
+            raise ValueError(
+                f"{name} contains doc id outside [0, {self.nd})")
+        return sorted({(min(int(a), int(b)), max(int(a), int(b)))
+                       for a, b in arr.tolist() if a != b})
+
+    def _apply_edge_change(self, pairs: list[tuple[int, int]],
+                           relation: str, *, add: bool) -> int:
+        """Add/remove undirected doc-doc edges of one relation in the
+        retriever graph and the GNN, without refitting anything.
+        Text signals, relevance/judging and trained weights are
+        untouched; adjacency/APPNP caches are invalidated and GNN
+        embeddings refreshed.  Returns undirected edges changed."""
+        if relation not in RELATION_ORDER:
+            raise ValueError(f"unknown relation {relation!r}; "
+                             f"known: {RELATION_ORDER}")
+        if not pairs:
+            return 0
+        if add and relation in ("doc-doc-fact", "doc-doc-similar"):
+            held_out = {(min(a, b), max(a, b))
+                        for a, b in getattr(self, "held_out_fact_pairs", [])}
+            leaked = [p for p in pairs if p in held_out]
+            if leaked:
+                raise ValueError(
+                    f"refusing to add held-out judged pairs {leaked} as "
+                    f"{relation}: that would leak the evaluation links "
+                    "into the graph")
+        rel_id = RELATION_ORDER.index(relation)
+        directed = [(a, b) for a, b in pairs] + [(b, a) for a, b in pairs]
+        if add:
+            existing = set(zip(self.edge_src.tolist(),
+                               self.edge_dst.tolist(),
+                               self.edge_type.tolist()))
+            fresh = [(a, b) for a, b in directed
+                     if (a, b, rel_id) not in existing]
+            if not fresh:
+                return 0
+            self.edge_src = np.concatenate(
+                [self.edge_src, [a for a, _ in fresh]])
+            self.edge_dst = np.concatenate(
+                [self.edge_dst, [b for _, b in fresh]])
+            self.edge_type = np.concatenate(
+                [self.edge_type, np.full(len(fresh), rel_id, dtype=int)])
+            changed = len(fresh) // 2
+            if self.gnn is not None:
+                self.gnn.add_edges([a for a, _ in fresh],
+                                   [b for _, b in fresh],
+                                   [rel_id] * len(fresh))
+        else:
+            drop = {(a, b, rel_id) for a, b in directed}
+            keep = np.array([(a, b, t) not in drop for a, b, t in zip(
+                self.edge_src.tolist(), self.edge_dst.tolist(),
+                self.edge_type.tolist())], dtype=bool)
+            changed = int((~keep).sum()) // 2
+            if changed == 0:
+                return 0
+            self.edge_src = self.edge_src[keep]
+            self.edge_dst = self.edge_dst[keep]
+            self.edge_type = self.edge_type[keep]
+            if self.gnn is not None:
+                self.gnn.remove_edges([a for a, _ in directed],
+                                      [b for _, b in directed],
+                                      [rel_id] * len(directed))
+        # Bookkeeping that mirrors the graph.
+        self.graph_stats["edges"] = int(len(self.edge_src) // 2)
+        if relation == "doc-doc-similar":
+            self._similar_pairs = int(
+                (self.edge_type == rel_id).sum()) // 2
+            self.graph_stats["similar_pairs_inferred"] = self._similar_pairs
+        if relation == "doc-doc-fact":
+            current = {(min(a, b), max(a, b))
+                       for a, b in self.graph_fact_pairs}
+            current = (current | set(pairs)) if add else (current - set(pairs))
+            self.graph_fact_pairs = sorted(current)
+            self.graph_stats["fact_pairs_in_graph"] = len(current)
+        self._adjacency_cache.clear()
+        self._appnp_cache.clear()
+        self.refresh_gnn_embeddings()
+        return changed
+
+    def add_edges(self, pairs: Iterable[tuple[int, int]] | np.ndarray,
+                  relation: str = "doc-doc-similar") -> int:
+        """Incrementally add undirected doc-doc edges (no refit, no
+        retraining).  Held-out judged pairs are refused for
+        fact/similar relations.  Returns edges actually added."""
+        return self._apply_edge_change(
+            self._validate_doc_pairs(pairs, "pairs"), relation, add=True)
+
+    def remove_edges(self, pairs: Iterable[tuple[int, int]] | np.ndarray,
+                     relation: str = "doc-doc-similar") -> int:
+        """Incrementally remove undirected doc-doc edges of one
+        relation.  Returns edges actually removed."""
+        return self._apply_edge_change(
+            self._validate_doc_pairs(pairs, "pairs"), relation, add=False)
+
+    def update_edges(
+            self,
+            add_pairs: Iterable[tuple[int, int]] | np.ndarray | None = None,
+            remove_pairs: Iterable[tuple[int, int]] | np.ndarray | None = None,
+            relation: str = "doc-doc-similar") -> dict[str, int]:
+        """Removals then additions of doc-doc edges in one call (a pair
+        named in both ends up present).  No refit/retraining."""
+        removed = (self.remove_edges(remove_pairs, relation)
+                   if remove_pairs is not None else 0)
+        added = (self.add_edges(add_pairs, relation)
+                 if add_pairs is not None else 0)
+        return {"added": added, "removed": removed}
 
     @staticmethod
     def _extract_persons(texts: list[str]) -> dict[str, list[int]]:
@@ -926,7 +1111,7 @@ class GraphRetriever:
                 if isinstance(v, list)
                 and all(isinstance(t, str) for t in v)) \
                 if isinstance(raw, dict) else OrderedDict()
-        except (OSError, ValueError):
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
             cache = OrderedDict()
         out, dirty = [], False
         for text in texts:
@@ -1161,7 +1346,7 @@ class GraphRetriever:
         pad = np.zeros((q.shape[0], gnn.d_in - q.shape[1]), dtype=q.dtype)
         return np.hstack([q, pad])
 
-    def encode_new_document(self, text: str) -> dict:
+    def encode_new_document(self, text: str) -> dict[str, Any]:
         """Inductive encoding of a brand-new document, no retraining.
 
         Neighbours come from the same aligned scoring path as query()
@@ -1183,7 +1368,8 @@ class GraphRetriever:
         return {"embedding": [round(float(x), 6) for x in q],
                 "neighbours": neighbours, "basis": "gnn-inductive"}
 
-    def _gnn_scores(self, base: dict, query_emb: np.ndarray,
+    def _gnn_scores(self, base: dict[str, np.ndarray],
+                    query_emb: np.ndarray,
                     *, mask_self: bool) -> np.ndarray | None:
         """Core GNN retrieval scores with neighbour-aligned query encoding.
 
@@ -1243,8 +1429,10 @@ class GraphRetriever:
             scores += (self.doc_person @ np.maximum(sims, 0).T).T
         return scores.astype(np.float32)
 
-    def build_features(self, base: dict[str, np.ndarray], query_emb: np.ndarray,
-                       spec: dict, *, mask_self: bool) -> tuple[dict[str, np.ndarray], float]:
+    def build_features(
+            self, base: dict[str, np.ndarray], query_emb: np.ndarray,
+            spec: dict[str, Any], *, mask_self: bool
+    ) -> tuple[dict[str, np.ndarray], float]:
         """All reranker features for a configuration, for arbitrary query rows."""
         query_emb = self._text_query_emb(query_emb)
         rank = {k: rank_normalise(v) for k, v in base.items()}
@@ -1298,7 +1486,7 @@ class GraphRetriever:
             masked[i, top20[i]] = fused[i, top20[i]]
         rank["rr20"] = rank_normalise(masked)
 
-        def relation_weights(member: dict) -> list[float] | None:
+        def relation_weights(member: dict[str, Any]) -> list[float] | None:
             if member.get("rel_w"):
                 return member["rel_w"]
             preset = member.get("preset", 2)
@@ -1419,7 +1607,10 @@ class GraphRetriever:
                                 combined * decay[None, :], combined)
         return combined
 
-    def _sample_spec(self, rng: random.Random, centre: dict | None) -> tuple[str, dict]:
+    def _sample_spec(
+            self, rng: random.Random,
+            centre: dict[str, Any] | None
+    ) -> tuple[str, dict[str, Any]]:
         roll = rng.random()
         mode = "local" if roll < 0.55 else ("ensemble" if roll < 0.80 else "global")
         if mode == "local" and centre:
@@ -1470,7 +1661,8 @@ class GraphRetriever:
         }
         return "global", spec
 
-    def search(self, *, log=print) -> dict:
+    def search(self, *, log: Callable[[str], None] = print
+               ) -> dict[str, Any]:
         """Run the configuration search; return model + report dictionaries.
 
         Model selection looks at validation queries only.  Test metrics
@@ -1484,10 +1676,10 @@ class GraphRetriever:
                 "no fact edges found: documents must explicitly reference each "
                 "other by file stem for held-out evaluation (see README)")
         rng = random.Random(cfg.seed)
-        centre: dict | None = None
+        centre: dict[str, Any] | None = None
         centre_weights: dict[str, float] = {}
-        best: dict | None = None
-        history: list[dict] = []
+        best: dict[str, Any] | None = None
+        history: list[dict[str, Any]] = []
         started = time.time()
 
         if cfg.rounds <= 0:
@@ -1576,7 +1768,9 @@ class GraphRetriever:
         return result
 
     # ---------------------------------------------------------------- query
-    def query_features(self, text: str, model: dict) -> tuple[np.ndarray, dict[str, np.ndarray]]:
+    def query_features(
+            self, text: str, model: dict[str, Any]
+    ) -> tuple[np.ndarray, dict[str, np.ndarray]]:
         """Combined scores plus the per-feature matrix for one query.
 
         The personalisation layer uses the feature matrix for online
@@ -1616,8 +1810,9 @@ class GraphRetriever:
         scores = self._combine(features, model["weights"])[0]
         return scores, {k: v[0] for k, v in features.items()}
 
-    def query(self, text: str, model: dict, *, top_k: int = 5,
-              exclude_doc_id: str | None = None) -> list[dict]:
+    def query(self, text: str, model: dict[str, Any], *,
+              top_k: int = 5,
+              exclude_doc_id: str | None = None) -> list[dict[str, Any]]:
         """Rank documents for an arbitrary natural-language query."""
         top_k = max(0, int(top_k))
         if top_k == 0:
@@ -1639,7 +1834,8 @@ class GraphRetriever:
         return results
 
 
-def write_run_outputs(result: dict, out_dir: str | Path) -> dict[str, Path]:
+def write_run_outputs(result: dict[str, Any],
+                      out_dir: str | Path) -> dict[str, Path]:
     """Persist model.json, history.jsonl, REPORT.md (+ gnn_weights.npz).
 
     All writes are atomic (temp file + os.replace); numpy scalars in
@@ -1659,7 +1855,7 @@ def write_run_outputs(result: dict, out_dir: str | Path) -> dict[str, Path]:
             with os.fdopen(fd, "wb") as fh:
                 np.savez(fh, **params)
             os.replace(tmp, weights_path)
-        except BaseException:
+        except Exception:
             try:
                 os.unlink(tmp)
             except OSError:
