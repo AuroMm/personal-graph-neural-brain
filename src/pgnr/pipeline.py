@@ -1,4 +1,10 @@
-"""Graph-propagation retrieval over a personal Markdown knowledge base.
+"""GNN-core retrieval over a personal Markdown knowledge base.
+
+The trainable relation-aware GNN (``pgnr.gnn``) is the sole core engine:
+graph embeddings, propagation, ranking, feedback training, skill routing
+and query expansion all run through it.  PPR/APPNP are retained only as
+initialisation/control features; BM25/vector are seed recall and
+cold-start fallback.
 
 Method (see docs/ARCHITECTURE.md for the full derivation)
 ---------------------------------------------------------
@@ -72,7 +78,7 @@ RELATION_PRESETS: list[list[float] | None] = [
     [2, 1, 0.3, 0.3, 0.5, 0.5, 1, 0.3, 0.2, 0.5],
 ]
 WEIGHT_GRID = [-0.8, -0.5, -0.2, 0, 0.1, 0.2, 0.3, 0.5, 0.7, 1.0, 1.5, 2.0, 2.5, 3.5, 5.0, 7.0, 10.0]
-SEED_SOURCES = ["bm25x", "fusedx", "qexp", "bm25", "fused", "chunk_max"]
+SEED_SOURCES = ["gnn", "bm25x", "fusedx", "qexp", "bm25", "fused", "chunk_max"]
 
 
 def tokenise(text: str) -> list[str]:
@@ -174,10 +180,15 @@ class SearchConfig:
     # Default on: 3-seed ablation on the bundled corpus, mean test
     # Hit@5 0.7866 -> 0.8762 (docs/EVALUATION.md).  Set False to ablate.
     gnn_enabled: bool = True
-    gnn_hidden_dim: int = 64
-    gnn_layers: int = 2
+    gnn_hidden_dim: int = 128
+    gnn_layers: int = 3
     gnn_epochs: int = 300
     gnn_lr: float = 0.01
+    gnn_dominant: bool = True   # gnn feature weight forced highest
+    gnn_use_doc_emb: bool = True
+    gnn_category_weight: float = 0.3
+    entity_merges: dict = field(default_factory=dict)  # alias -> canonical
+    gnn_frozen_random: bool = False  # ablation: untrained random GNN
     # Query-anchor loss weight; 1.0 chosen on validation queries in the
     # ablation (0.0 collapses the query projection, see EVALUATION.md).
     gnn_anchor_weight: float = 1.0
@@ -273,11 +284,33 @@ class GraphRetriever:
         categories = sorted(set(self.labels))
         budget = max(0, cfg.max_nodes - nd - nc - len(tools) - len(categories))
         entity_idx = np.array(candidates[:budget], dtype=int)
-        ne = len(entity_idx)
         self.entity_idx = entity_idx
-        self.entity_names = [str(vocab[j]) for j in entity_idx]
-        self.doc_entity = ((x_word[:nd][:, entity_idx] > 0).astype(np.float32).tocsr()
-                           if ne else csr_matrix((nd, 0), dtype=np.float32))
+        raw_names = [str(vocab[j]) for j in entity_idx]
+        # Entity alias merges fold into the graph itself: alias entity
+        # nodes collapse into their canonical node before edges are built.
+        merges = dict(getattr(cfg, "entity_merges", {}) or {})
+        canonical_names: list[str] = []
+        fold_map: list[int] = []
+        for name in raw_names:
+            canon = merges.get(name, name)
+            if canon not in canonical_names:
+                canonical_names.append(canon)
+            fold_map.append(canonical_names.index(canon))
+        self.entity_names = canonical_names
+        ne = len(canonical_names)
+        if len(entity_idx):
+            from scipy.sparse import csr_matrix as _csr
+            fold = _csr((np.ones(len(fold_map)),
+                         (np.arange(len(fold_map)), fold_map)),
+                        shape=(len(fold_map), ne))
+            merged = ((x_word[:nd][:, entity_idx] > 0).astype(np.float32)
+                      @ fold)
+            self.doc_entity = (merged > 0).astype(np.float32).tocsr()
+            self._x_ent_merged = (((x_word[:, entity_idx] > 0)
+                                   .astype(np.float32) @ fold) > 0)
+        else:
+            self.doc_entity = csr_matrix((nd, 0), dtype=np.float32)
+            self._x_ent_merged = None
 
         # --- heterogeneous graph -------------------------------------------
         n_nodes = nd + nc + ne + len(tools) + len(categories)
@@ -298,7 +331,8 @@ class GraphRetriever:
         for ci in range(nc - 1):
             if self.chunk_doc[ci] == self.chunk_doc[ci + 1]:
                 add("chunk-adjacent", off_c + ci, off_c + ci + 1)
-        x_ent = x_word[:, entity_idx].tocsc() if ne else None
+        x_ent = (self._x_ent_merged.tocsc()
+                 if getattr(self, "_x_ent_merged", None) is not None else None)
         if x_ent is not None:
             for e in range(ne):
                 for r in x_ent.indices[x_ent.indptr[e]:x_ent.indptr[e + 1]]:
@@ -391,6 +425,20 @@ class GraphRetriever:
             for di in person_docs[name]:
                 add("doc-person", di, person_offset + pi)
 
+        self.offsets = {"chunk": off_c, "entity": off_e, "tool": off_t,
+                        "category": off_k, "person": person_offset}
+        self.categories = categories
+        # doc x person incidence for GNN query expansion.
+        if persons:
+            rows, cols = [], []
+            for pi, name in enumerate(persons):
+                for di in person_docs[name]:
+                    rows.append(di); cols.append(pi)
+            self.doc_person = csr_matrix(
+                (np.ones(len(rows), dtype=np.float32), (rows, cols)),
+                shape=(nd, len(persons)))
+        else:
+            self.doc_person = csr_matrix((nd, 0), dtype=np.float32)
         self.edge_src = np.array(src, dtype=int)
         self.edge_dst = np.array(dst, dtype=int)
         self.edge_type = np.array(typ, dtype=int)
@@ -418,6 +466,30 @@ class GraphRetriever:
                 if len(rows):
                     z_all[off_e + e] = z[rows].mean(axis=0)
         self.node_emb = normalize(z_all).astype(np.float32)
+        # AML motif features per node: fan-in/fan-out degree, relation
+        # diversity, doc-doc cycle participation (triangle-ish closure).
+        motif = np.zeros((n_nodes, 4), dtype=np.float32)
+        if len(src):
+            deg = np.bincount(np.array(src), minlength=n_nodes).astype(np.float64)
+            motif[:, 0] = np.log1p(deg) / max(np.log1p(deg.max()), 1e-9)
+            for node in range(min(n_nodes, nd)):
+                motif[node, 1] = motif[node, 0]
+            rel_div = np.zeros(n_nodes)
+            seen = [set() for _ in range(n_nodes)]
+            for a, t in zip(src, typ):
+                seen[a].add(t)
+            motif[:, 2] = np.array([len(x) for x in seen]) / len(RELATION_ORDER)
+            doc_adj: dict[int, set] = {}
+            for a, b in graph_pairs:
+                doc_adj.setdefault(a, set()).add(b)
+                doc_adj.setdefault(b, set()).add(a)
+            for a, nbrs in doc_adj.items():
+                triangles = sum(len(nbrs & doc_adj.get(b, set()))
+                                for b in nbrs) / 2
+                motif[a, 3] = min(1.0, triangles / max(len(nbrs), 1))
+        self.motif_features = motif
+        self.gnn_node_features = np.hstack(
+            [self.node_emb, 0.5 * motif]).astype(np.float32)
 
         # --- base score matrices for self-queries ---------------------------
         vector = (self.query_emb @ self.doc_emb.T).astype(np.float32)
@@ -428,11 +500,21 @@ class GraphRetriever:
             if mask.any():
                 chunk_max[:, di] = chunk_cos[:, mask].max(axis=1)
         if ne:
-            doc_ent = normalize((x_word[:nd][:, entity_idx] > 0).astype(np.float32))
+            doc_ent = normalize(self.doc_entity.astype(np.float32))
             self._doc_ent_norm = doc_ent
-            query_ent = normalize((self.word_vec.transform(queries)[:, entity_idx] > 0).astype(np.float32))
+            # Query entities fold through the same alias map.
+            q_raw = (self.word_vec.transform(queries)[:, entity_idx] > 0).astype(np.float32)
+            if q_raw.shape[1] != ne:
+                from scipy.sparse import csr_matrix as _csr
+                fold_map_q = [canonical_names.index(merges.get(n, n))
+                              for n in raw_names]
+                fold = _csr((np.ones(len(fold_map_q)),
+                             (np.arange(len(fold_map_q)), fold_map_q)),
+                            shape=(len(fold_map_q), ne))
+                q_raw = ((q_raw @ fold) > 0).astype(np.float32)
+            query_ent = normalize(q_raw)
             entity = np.asarray((query_ent @ doc_ent.T).todense(), dtype=np.float32)
-            weighted = normalize(((x_word[:nd][:, entity_idx] > 0).astype(np.float32)).multiply(idf[entity_idx]).tocsr())
+            weighted = normalize(self.doc_entity.astype(np.float32))
             common = np.asarray((weighted @ weighted.T).todense(), dtype=np.float32)
         else:
             self._doc_ent_norm = None
@@ -477,18 +559,78 @@ class GraphRetriever:
         # --- optional trainable relation-aware encoder --------------------
         self.gnn: RelationGNN | None = None
         self.gnn_doc_emb: np.ndarray | None = None
+        self.gnn_relation_emb: dict = {}
+        self.gnn_node_emb = None
         if cfg.gnn_enabled and self.graph_fact_pairs:
+            # Large-corpus auto-scaling: fewer epochs + edge sampling so
+            # 2k-doc training stays minutes, not hours.
+            epochs = cfg.gnn_epochs
+            max_edges = 0
+            if nd <= 200:
+                epochs = min(epochs, 150)
+            if nd > 2000:
+                epochs = min(epochs, 50); max_edges = 150_000
+            elif nd > 1000:
+                epochs = min(epochs, 80); max_edges = 250_000
+            self.gnn_effective_epochs = epochs
+            cat_index = {c: i for i, c in enumerate(categories)}
+            doc_labels = np.array([cat_index[l] for l in self.labels])
             self.gnn = RelationGNN(
-                self.node_emb, self.edge_src, self.edge_dst, self.edge_type,
+                self.gnn_node_features, self.edge_src, self.edge_dst, self.edge_type,
                 RELATION_ORDER, nd,
                 GNNConfig(hidden_dim=cfg.gnn_hidden_dim,
-                          layers=cfg.gnn_layers, epochs=cfg.gnn_epochs,
+                          layers=cfg.gnn_layers, epochs=epochs,
                           lr=cfg.gnn_lr, seed=cfg.seed,
-                          anchor_weight=cfg.gnn_anchor_weight))
-            self.gnn.fit(self.graph_fact_pairs,
-                         forbidden_pairs=self.held_out_fact_pairs,
-                         query_features=self.query_emb)
-            self.gnn_doc_emb = self.gnn.encode_docs()
+                          anchor_weight=cfg.gnn_anchor_weight,
+                          use_doc_emb=cfg.gnn_use_doc_emb,
+                          category_weight=cfg.gnn_category_weight,
+                          max_edges_per_relation=max_edges),
+                doc_labels=doc_labels)
+            # Anchor/category heads train on training-side docs only.
+            anchor_idx = np.array(sorted(
+                {i for pair in self.graph_fact_pairs for i in pair}), dtype=int)
+            self.gnn_anchor_idx = anchor_idx
+            if not cfg.gnn_frozen_random:
+                self.gnn.fit(self.graph_fact_pairs,
+                             forbidden_pairs=self.held_out_fact_pairs,
+                             query_features=self._gnn_query_input(self.query_emb),
+                             anchor_indices=anchor_idx)
+                self.gnn.fit_attention(self._gnn_query_input(self.query_emb[anchor_idx]), anchor_idx)
+            self.refresh_gnn_embeddings()
+
+    def refresh_gnn_embeddings(self) -> None:
+        """Recompute cached GNN embeddings (after fit / feedback tune)."""
+        if getattr(self, "gnn", None) is None:
+            return
+        self.gnn_doc_emb = self.gnn.encode_docs()
+        self.gnn_node_emb = self.gnn.encode_nodes()
+        self.gnn_relation_emb = self.gnn.relation_doc_embeddings()
+
+    def gnn_expand_query(self, text: str, top_k: int = 8) -> dict:
+        """Query expansion through GNN entity/person neighbours."""
+        if getattr(self, "gnn", None) is None:
+            return {"entities": [], "persons": [], "documents": []}
+        q = self.gnn.encode_query(self._gnn_query_input(self._embed([text])))[0]
+        off = self.offsets
+        out: dict = {"entities": [], "persons": [], "documents": []}
+        if self.entity_names:
+            sims = self.gnn_node_emb[off["entity"]:off["entity"] + len(self.entity_names)] @ q
+            for j in np.argsort(-sims)[:top_k]:
+                out["entities"].append(
+                    {"entity": self.entity_names[int(j)],
+                     "score": round(float(sims[j]), 4)})
+        if self.person_names:
+            sims = self.gnn_node_emb[off["person"]:off["person"] + len(self.person_names)] @ q
+            for j in np.argsort(-sims)[:top_k]:
+                out["persons"].append(
+                    {"person": self.person_names[int(j)],
+                     "score": round(float(sims[j]), 4)})
+        scores, _ = self.query_features(text, {"spec": {"preset": 2},
+                                               "weights": {"gnn": 1.0,
+                                                           "gnn_expand": 1.0}})
+        for idx in np.argsort(-scores)[:top_k]:
+            out["documents"].append(self.documents[int(idx)].doc_id)
+        return out
 
     def _fact_pairs(self) -> list[tuple[int, int]]:
         """Explicit cross-references: a document naming another's file stem."""
@@ -667,15 +809,107 @@ class GraphRetriever:
             weights[i, top[i]] = rank_scores[i, top[i]]
         return rank_normalise(weights @ self.common_entity)
 
+    def _gnn_query_input(self, query_emb: np.ndarray) -> np.ndarray:
+        """Pad text query embedding with zero motif columns for the GNN."""
+        gnn = getattr(self, "gnn", None)
+        if gnn is None or query_emb.shape[1] >= gnn.d_in:
+            return query_emb
+        pad = np.zeros((query_emb.shape[0], gnn.d_in - query_emb.shape[1]),
+                       dtype=query_emb.dtype)
+        return np.hstack([query_emb, pad])
+
+    def encode_new_document(self, text: str) -> dict:
+        """Inductive encoding of a brand-new document, no retraining."""
+        emb = self._embed([text])
+        if getattr(self, "gnn", None) is None:
+            return {"embedding": emb[0].tolist(), "neighbours": []}
+        q = self.gnn.encode_query(self._gnn_query_input(emb))[0]
+        sims = self.gnn_doc_emb @ q
+        neighbours = [{"doc_id": self.documents[int(j)].doc_id,
+                       "score": round(float(sims[j]), 4)}
+                      for j in np.argsort(-sims)[:5]]
+        return {"embedding": [round(float(x), 6) for x in q],
+                "neighbours": neighbours, "basis": "gnn-inductive"}
+
+    def _gnn_scores(self, base: dict, query_emb: np.ndarray,
+                    *, mask_self: bool) -> np.ndarray | None:
+        """Core GNN retrieval scores with neighbour-aligned query encoding.
+
+        The raw query projection is pulled toward the GNN embeddings of
+        its top seed documents (BM25/vector seed recall), aligning the
+        text-query point with the document manifold the encoder trained.
+        Self is excluded from neighbours when masking (evaluation), so
+        no judged document anchors its own query.  Relation attention
+        blends per-relation doc embeddings by query-conditioned gates.
+        """
+        gnn = getattr(self, "gnn", None)
+        if gnn is None or getattr(self, "gnn_doc_emb", None) is None:
+            return None
+        q = gnn.encode_query(self._gnn_query_input(query_emb)).astype(np.float64)
+        seed = (rank_normalise(base["bm25"]) + rank_normalise(base["vector"]))
+        rows = seed.shape[0]
+        k = int(min(5, self.nd))
+        aligned = q.copy()
+        for i in range(rows):
+            order = np.argsort(-seed[i])
+            neighbours = [int(j) for j in order
+                          if not (mask_self and j == i)][:k]
+            if neighbours:
+                weights = np.maximum(seed[i, neighbours], 0) + 1e-6
+                centroid = np.average(self.gnn_doc_emb[neighbours],
+                                      axis=0, weights=weights)
+                aligned[i] = q[i] + 0.15 * centroid
+        aligned /= np.maximum(np.linalg.norm(aligned, axis=1, keepdims=True), 1e-12)
+        scores = (aligned @ self.gnn_doc_emb.T).astype(np.float32)
+        rel_emb = getattr(self, "gnn_relation_emb", {}) or {}
+        if rel_emb:
+            alpha = gnn.attention_weights(self._gnn_query_input(query_emb))
+            att = np.zeros_like(scores, dtype=np.float64)
+            for name, emb in rel_emb.items():
+                r = RELATION_ORDER.index(name)
+                att += alpha[:, r:r + 1] * (aligned @ emb.T)
+            scores = (0.75 * scores + 0.25 * att).astype(np.float32)
+        if mask_self:
+            np.fill_diagonal(scores, -1e9)
+        return scores
+
+    def _gnn_expand_scores(self, query_emb: np.ndarray) -> np.ndarray | None:
+        gnn = getattr(self, "gnn", None)
+        node_emb = getattr(self, "gnn_node_emb", None)
+        if gnn is None or node_emb is None:
+            return None
+        q = gnn.encode_query(self._gnn_query_input(query_emb)).astype(np.float64)
+        off = getattr(self, "offsets", {})
+        scores = np.zeros((q.shape[0], self.nd), dtype=np.float64)
+        if self.entity_names and "entity" in off:
+            sims = q @ node_emb[off["entity"]:off["entity"] + len(self.entity_names)].T
+            scores += np.maximum(sims, 0) @ self.doc_entity.T.toarray() \
+                if hasattr(self.doc_entity, "toarray") else 0
+        if getattr(self, "person_names", None) and "person" in off:
+            sims = q @ node_emb[off["person"]:off["person"] + len(self.person_names)].T
+            scores += np.maximum(sims, 0) @ self.doc_person.T.toarray()
+        return scores.astype(np.float32)
+
     def build_features(self, base: dict[str, np.ndarray], query_emb: np.ndarray,
                        spec: dict, *, mask_self: bool) -> tuple[dict[str, np.ndarray], float]:
         """All reranker features for a configuration, for arbitrary query rows."""
         rank = {k: rank_normalise(v) for k, v in base.items()}
-        fused = ((rank["bm25"] + rank["chunk_max"] + rank["vector"]) / 3).astype(np.float32)
+        # GNN is the core signal; BM25/vector/chunk are seed recall and
+        # cold-start fallback only.
+        gnn_scores = self._gnn_scores(base, query_emb, mask_self=mask_self)
+        if gnn_scores is not None:
+            rank["gnn"] = rank_normalise(gnn_scores)
+            fused = (0.55 * rank["gnn"] + 0.15 * rank["bm25"]
+                     + 0.15 * rank["vector"]
+                     + 0.15 * rank["chunk_max"]).astype(np.float32)
+        else:
+            fused = ((rank["bm25"] + rank["chunk_max"] + rank["vector"]) / 3).astype(np.float32)
         rank["fused"] = fused
 
         seed_scores: dict[str, np.ndarray] = dict(base)
         seed_scores["fused"] = fused
+        if gnn_scores is not None:
+            seed_scores["gnn"] = gnn_scores
         for name, source in (("bm25x", rank["bm25"]), ("fusedx", fused)):
             expanded = (0.5 * source + 0.5 * self._expand_seeds(source)).astype(np.float32)
             if mask_self:
@@ -710,7 +944,7 @@ class GraphRetriever:
             parts = []
             for member in spec["members"]:
                 adj = self.adjacency(relation_weights(member))
-                ppr = self._ppr(adj, seed_scores[member["seed_src"]],
+                ppr = self._ppr(adj, seed_scores.get(member["seed_src"], seed_scores["fusedx"]),
                                 member["topk"], member["ppr_alpha"], hops)
                 if mask_self:
                     np.fill_diagonal(ppr, -1e9)
@@ -719,7 +953,7 @@ class GraphRetriever:
             adj = self.adjacency(relation_weights(spec))
         else:
             adj = self.adjacency(relation_weights(spec))
-            ppr = self._ppr(adj, seed_scores[spec.get("seed_src", "fusedx")],
+            ppr = self._ppr(adj, seed_scores.get(spec.get("seed_src", "fusedx"), seed_scores["fusedx"]),
                             int(spec.get("topk", 70)), float(spec.get("ppr_alpha", 0.2)), hops)
             if mask_self:
                 np.fill_diagonal(ppr, -1e9)
@@ -730,15 +964,13 @@ class GraphRetriever:
         if mask_self:
             np.fill_diagonal(appnp, -1e9)
         rank["appnp2"] = rank_normalise(appnp)
-        # Trainable relation-aware encoder feature (pgnr.gnn), when on.
-        # getattr guards retrievers unpickled from caches predating it.
-        gnn = getattr(self, "gnn", None)
-        if gnn is not None and getattr(self, "gnn_doc_emb", None) is not None:
-            gnn_scores = (gnn.encode_query(query_emb)
-                          @ self.gnn_doc_emb.T).astype(np.float32)
+        # GNN query expansion: entity/person neighbours of the query in
+        # GNN space propagate to their documents.
+        expand = self._gnn_expand_scores(query_emb)
+        if expand is not None:
             if mask_self:
-                np.fill_diagonal(gnn_scores, -1e9)
-            rank["gnn"] = rank_normalise(gnn_scores)
+                np.fill_diagonal(expand, -1e9)
+            rank["gnn_expand"] = rank_normalise(expand)
         # Time decay on the ranking side: every feature for a document is
         # scaled by its freshness factor, so the combined score inherits
         # exactly one decay factor (no double-counting across features).
@@ -782,6 +1014,12 @@ class GraphRetriever:
                     if value > best_value:
                         best_value, best_weight = value, candidate
                 weights[key] = best_weight
+        if getattr(self.config, "gnn_dominant", True) and "gnn" in weights:
+            # Owner's mandate: GNN is the core engine, its weight is the
+            # highest by construction; PPR/APPNP/BM25 are control/fallback.
+            others = [v for k, v in weights.items() if k != "gnn"]
+            weights["gnn"] = max(weights["gnn"],
+                                 (max(others) + 0.5) if others else 0.0, 2.5)
         return weights
 
     @staticmethod
@@ -800,7 +1038,7 @@ class GraphRetriever:
                 "topk": int(min(140, max(3, centre.get("topk", 70)
                                          + rng.choice([-20, 0, 10, 20, 35, 50])))),
                 "seed_src": centre.get("seed_src", "fusedx") if rng.random() < 0.35
-                            else rng.choice(["bm25x", "bm25x", "fusedx", "fusedx", "qexp", "qexp", "bm25", "fused"]),
+                            else rng.choice(["gnn", "gnn", "bm25x", "fusedx", "qexp", "bm25", "fused"]),
                 "appnp_alpha": round(min(0.9, max(0.2, centre.get("appnp_alpha", 0.5)
                                                   + rng.choice([-0.2, -0.1, 0, 0.1, 0.2]))), 3),
                 "hops": rng.choice([2, 2, 2, 3]),
@@ -817,14 +1055,14 @@ class GraphRetriever:
                 "preset": rng.choice([1, 2, 3]),
                 "ppr_alpha": rng.choice([0.05, 0.08, 0.15, 0.2, 0.3, 0.4]),
                 "topk": rng.choice([30, 50, 70, 90, 110, 130]),
-                "seed_src": rng.choice(["bm25x", "fusedx", "qexp", "bm25", "fused"]),
+                "seed_src": rng.choice(["gnn", "bm25x", "fusedx", "qexp", "bm25", "fused"]),
                 "appnp_alpha": rng.choice([0.4, 0.5, 0.6]),
                 "hops": rng.choice([2, 2, 3]),
                 "members": [
                     {"preset": rng.choice([1, 2, 3]),
                      "ppr_alpha": rng.choice([0.15, 0.2, 0.3, 0.4]),
                      "topk": rng.choice([30, 50, 70, 90, 110, 130]),
-                     "seed_src": rng.choice(["bm25x", "fusedx", "qexp", "bm25", "fused"])}
+                     "seed_src": rng.choice(["gnn", "bm25x", "fusedx", "qexp", "bm25", "fused"])}
                     for _ in range(rng.choice([2, 3]))
                 ],
             }
@@ -864,8 +1102,7 @@ class GraphRetriever:
                     "seed_src": "fusedx", "appnp_alpha": 0.5, "hops": 2}
             features, mean_cos = self.build_features(
                 self.base_scores, self.query_emb, spec, mask_self=True)
-            weights = {k: (1.0 if k in ("bm25", "chunk_max", "common_entity")
-                           else 0.3) for k in features}
+            weights = {k: (5.0 if k == "gnn" else 1.0 if k in ("bm25", "chunk_max", "common_entity") else 0.3) for k in features}
             combined = self._combine(features, weights)
             val = retrieval_metrics(combined, self.validation_queries, self.relevance)
             best = {"round": 0, "mode": "default", "spec": spec,
@@ -879,7 +1116,7 @@ class GraphRetriever:
             features, mean_cos = self.build_features(
                 self.base_scores, self.query_emb, spec, mask_self=True)
             initial = centre_weights if mode != "global" and centre_weights else {
-                k: (1.0 if k in ("bm25", "chunk_max", "common_entity") else 0.3) for k in features}
+                k: (5.0 if k == "gnn" else 1.0 if k in ("bm25", "chunk_max", "common_entity") else 0.3) for k in features}
             weights = self._learn_weights(features, self.validation_queries, initial)
             combined = self._combine(features, weights)
             val = retrieval_metrics(combined, self.validation_queries, self.relevance)
@@ -924,7 +1161,11 @@ class GraphRetriever:
             "baselines_test": baselines,
             "rounds_run": len(history),
             "seed": cfg.seed,
-            "gnn": ({"enabled": True,
+            "gnn": ({"enabled": True, "core_engine": True,
+                     "hidden_dim": cfg.gnn_hidden_dim,
+                     "layers": cfg.gnn_layers,
+                     "epochs": getattr(self, "gnn_effective_epochs", cfg.gnn_epochs),
+                     "dominant_weight": cfg.gnn_dominant,
                      "relation_gates": self.gnn.relation_gates(),
                      "history": self.gnn.history}
                     if getattr(self, "gnn", None) is not None

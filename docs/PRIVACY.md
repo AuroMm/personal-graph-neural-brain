@@ -38,3 +38,13 @@ PGNR runs fully offline: no network calls, no telemetry, no API keys.
 Embeddings are computed locally with TF-IDF/SVD. If you swap in a hosted
 embedding or reranking API, your corpus text leaves the machine — that is a
 different privacy posture and should be documented as such.
+
+
+## Poisoning defence boundary (heuristic)
+
+Source-trust tiers and injection-pattern detection are heuristics:
+pattern lists and provenance labels, not a security guarantee. A
+determined poisoned document written in plain language with owner-file
+provenance will not be caught. The defence raises the cost of casual
+injection and makes low-trust material visible/auditable (Brain Radar);
+it does not prove material is clean.

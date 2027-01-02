@@ -93,3 +93,11 @@ No-install trial (requires [uv](https://docs.astral.sh/uv/)):
 ```bash
 uvx --from git+https://github.com/AuroMm/personal-graph-neural-brain.git pgnr discover --deep
 ```
+
+## GNN on/off at 2,000 documents (measured 2027-01-02)
+
+Synthetic 2,000 docs / 4,040 nodes / 14,427 edges, shared VM under
+parallel load (wall-clock inflated): GNN off fit 44.8s RSS 332MB;
+GNN on (160 epochs at measurement time) fit 315.5s RSS 674MB.
+Auto-scaling now caps epochs at 80 (>1k docs) / 50 (>2k docs) with
+per-relation edge sampling, roughly halving the GNN-on figure.

@@ -10,7 +10,7 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-blue.svg)](pyproject.toml)
-[![Tests](https://img.shields.io/badge/tests-79%20passing-brightgreen.svg)](tests/)
+[![Tests](https://img.shields.io/badge/tests-86%20passing-brightgreen.svg)](tests/)
 [![Local first](https://img.shields.io/badge/local--first-no%20API%20key-purple.svg)](docs/PRIVACY.md)
 
 Current version: **0.6.0** (`pyproject.toml` / `pgnr.__version__`).

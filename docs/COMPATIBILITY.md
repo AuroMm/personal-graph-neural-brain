@@ -19,8 +19,9 @@ a host it has not actually been run in:
 |---|---|---|
 | CLI | `pgnr discover / onboard / brain context / learn …` | ✅ 已实测 |
 | Python API | `from pgnr import PersonalBrain` | ✅ 已实测 |
-| MCP server (stdio) | `pgnr-mcp` | ✅ 已实测 (stdio protocol, tool calls) |
-| HTTP JSON API | `pgnr serve` (`/context`, `/query`, `/feedback`, …) | ✅ 已实测 |
+| MCP server (stdio) | `pgnr-mcp` (7 tools: `brain_context`, `brain_query`, `brain_remember`, `brain_note`, `brain_feedback`, `brain_profile`, `brain_forget`) | ✅ 已实测 (stdio protocol, tool calls) |
+| HTTP JSON API | `pgnr serve` (`GET /health /profile`, `POST /context /query /remember /note /feedback /forget`; non-loopback binds require `PGNR_TOKEN` + Bearer auth, enforced at startup) | ✅ 已实测 |
+| MCP config generation | `pgnr install --mcp-config` (print snippet) / `--mcp-config-path <file>` (merge without overwriting other servers) | ✅ 已实测 (config writing; the receiving host is per-host below) |
 
 Everything below is built on this tested core; the per-host wiring is what
 is untested.
@@ -41,7 +42,9 @@ is untested.
 
 Requirements for full mode: Python ≥ 3.10 with NumPy/SciPy/scikit-learn,
 file access to the person's material, and a writable state directory.
-No GPU, no API key, no network.
+No GPU, no API key, no network for the core (the GNN trains locally on
+CPU); GitHub learning (`pgnr learn search/ingest`) is the explicit
+network exception. Current version: 0.6.0.
 
 The universal fallback is the HTTP API: if it can POST JSON, it can use
 the brain.

@@ -56,7 +56,8 @@ DEFAULT_MODEL = {
              "appnp_alpha": 0.5, "hops": 2},
     "weights": {"vector": 1.0, "chunk_max": 1.0, "bm25": 0.7, "entity": 0.4,
                 "common_entity": 0.4, "same_cat": 0.0, "fused": 0.7,
-                "qexp": 0.4, "rr20": 0.3, "ppr2": 2.5, "appnp2": 0.8, "gnn": 2.5},
+                "qexp": 0.4, "rr20": 0.3, "ppr2": 1.0, "appnp2": 0.5,
+                "gnn": 5.0, "gnn_expand": 1.5},
 }
 
 FACT_KINDS = ("fact", "preference", "goal", "style", "project", "person", "constraint")
@@ -270,6 +271,18 @@ def _source_fingerprint(sources: list[str]) -> str:
     h = hashlib.sha1()
     from . import __version__  # code/tokeniser changes must bust the cache
     h.update(f"pgnr/{__version__}\n".encode())
+    # Hash the package source + SearchConfig defaults: any code or
+    # config change invalidates cached documents/retriever (a stale
+    # cache missing the GNN layer must never be served).
+    import dataclasses
+    pkg = Path(__file__).parent
+    for module in sorted(pkg.glob("*.py")):
+        try:
+            h.update(module.name.encode())
+            h.update(hashlib.sha1(module.read_bytes()).digest())
+        except OSError:
+            continue
+    h.update(repr(dataclasses.asdict(SearchConfig())).encode())
     for source in sources:
         root = Path(source).expanduser()
         try:
@@ -290,6 +303,55 @@ def _source_fingerprint(sources: list[str]) -> str:
     return h.hexdigest()
 
 
+_CACHE_MAGIC = b"PGNR-CACHE-v2\n"
+
+
+def _cache_key(state_dir: Path) -> bytes:
+    key_file = state_dir / ".cache-key"
+    try:
+        return key_file.read_bytes()
+    except OSError:
+        key = os.urandom(32)
+        try:
+            key_file.write_bytes(key)
+            os.chmod(key_file, 0o600)
+        except OSError:
+            pass
+        return key
+
+
+def _cache_write(state_dir: Path, cache: Path, payload: dict) -> None:
+    """Pickle cache with HMAC signature; unsigned caches are never read."""
+    import hmac as _hmac
+    import pickle
+    body = pickle.dumps(payload)
+    sig = _hmac.new(_cache_key(state_dir), body, hashlib.sha256).digest()
+    cache.write_bytes(_CACHE_MAGIC + sig + body)
+    try:
+        os.chmod(cache, 0o600)
+    except OSError:
+        pass
+
+
+def _cache_read(state_dir: Path, cache: Path) -> dict | None:
+    import hmac as _hmac
+    import pickle
+    try:
+        raw = cache.read_bytes()
+    except OSError:
+        return None
+    if not raw.startswith(_CACHE_MAGIC) or len(raw) < len(_CACHE_MAGIC) + 32:
+        return None  # legacy/unsigned cache: rebuild, never unpickle
+    sig, body = raw[len(_CACHE_MAGIC):len(_CACHE_MAGIC) + 32], raw[len(_CACHE_MAGIC) + 32:]
+    expect = _hmac.new(_cache_key(state_dir), body, hashlib.sha256).digest()
+    if not _hmac.compare_digest(sig, expect):
+        return None
+    try:
+        return pickle.loads(body)
+    except Exception:
+        return None
+
+
 def _load_documents_cached(sources: list[str], state_dir: Path, *,
                            skeleton: bool = False):
     """Load + dedupe documents, cached on disk by source fingerprint.
@@ -300,16 +362,11 @@ def _load_documents_cached(sources: list[str], state_dir: Path, *,
     so a skeleton cache is never served as full text (or vice versa) —
     a later full onboard really does replace the skeleton.
     """
-    import pickle
     cache = state_dir / "documents.pkl"
     fingerprint = _source_fingerprint(sources) + ("|skeleton" if skeleton else "|full")
-    if cache.exists():
-        try:
-            saved = pickle.loads(cache.read_bytes())
-            if saved.get("fingerprint") == fingerprint:
-                return saved["documents"], saved["dedupe_report"]
-        except Exception:
-            pass
+    saved = _cache_read(state_dir, cache)
+    if saved and saved.get("fingerprint") == fingerprint:
+        return saved["documents"], saved["dedupe_report"]
     loaded = load_personal_sources(sources, skeleton=skeleton)
     if skeleton:
         # No dedupe on skeleton text: distinct documents sharing a title
@@ -322,9 +379,9 @@ def _load_documents_cached(sources: list[str], state_dir: Path, *,
     else:
         documents, report = _dedupe(loaded)
     try:
-        cache.write_bytes(pickle.dumps(
-            {"fingerprint": fingerprint, "documents": documents,
-             "dedupe_report": report}))
+        _cache_write(state_dir, cache,
+                     {"fingerprint": fingerprint, "documents": documents,
+                      "dedupe_report": report})
     except OSError:
         pass
     return documents, report
@@ -355,6 +412,10 @@ class PersonalBrain:
         self.sources = [str(Path(s).expanduser()) for s in sources]
         self.state_dir = Path(state_dir).expanduser()
         self.state_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            os.chmod(self.state_dir, 0o700)
+        except OSError:
+            pass
         self.learning_rate = learning_rate
         self.decay = decay
         self.state = self._load_state()  # fail fast on corrupt state
@@ -386,27 +447,33 @@ class PersonalBrain:
         startup; caching it makes daily context/feedback calls seconds
         instead of minutes.  Invalidates with the document cache.
         """
-        import pickle
         cache = self.state_dir / "retriever.pkl"
+        merges = dict(self.state.get("entity_merges", {}) or {})
         fingerprint = (_source_fingerprint(self.sources)
-                       + ("|skeleton" if self.skeleton else "|full"))
-        if cache.exists():
-            try:
-                saved = pickle.loads(cache.read_bytes())
-                if saved.get("fingerprint") == fingerprint:
-                    retriever = saved["retriever"]
-                    retriever.cache_stats = {"hits": len(self.documents), "misses": 0}
-                    return retriever
-            except Exception:
-                pass
-        retriever = GraphRetriever(self.documents, SearchConfig(),
-                                   cache_dir=self.state_dir / "cache")
+                       + ("|skeleton" if self.skeleton else "|full")
+                       + "|merges=" + json.dumps(merges, sort_keys=True))
+        self._retriever_fingerprint = fingerprint
+        saved = _cache_read(self.state_dir, cache)
+        if saved and saved.get("fingerprint") == fingerprint:
+            retriever = saved["retriever"]
+            # A cache predating the GNN core must be rebuilt, not served.
+            if getattr(retriever, "gnn", None) is not None or \
+                    not retriever.config.gnn_enabled:
+                retriever.cache_stats = {"hits": len(self.documents), "misses": 0}
+                return retriever
+        retriever = GraphRetriever(
+            self.documents, SearchConfig(entity_merges=merges),
+            cache_dir=self.state_dir / "cache")
+        self._save_retriever_cache(retriever)
+        return retriever
+
+    def _save_retriever_cache(self, retriever=None) -> None:
         try:
-            cache.write_bytes(pickle.dumps(
-                {"fingerprint": fingerprint, "retriever": retriever}))
+            _cache_write(self.state_dir, self.state_dir / "retriever.pkl",
+                         {"fingerprint": self._retriever_fingerprint,
+                          "retriever": retriever or self.retriever})
         except Exception:
             pass
-        return retriever
 
     @staticmethod
     def _default_state() -> dict:
@@ -503,7 +570,8 @@ class PersonalBrain:
 
     def rank(self, query: str, *, top_k: int = 8,
              diversity: float = 0.15, explore: bool = False,
-             include_seed_skills: bool | None = None) -> list[dict]:
+             include_seed_skills: bool | None = None,
+             as_of: float | str | None = None) -> list[dict]:
         """Rank with learned personalisation applied, and explain each hit.
 
         ``explore=True`` reserves the last slot for one low-exposure
@@ -516,6 +584,17 @@ class PersonalBrain:
         discovery loop turn it on explicitly.
         """
         scores, features = self.retriever.query_features(query, self.model)
+        # Bi-temporal as_of: only documents known by then may rank.
+        if as_of is not None:
+            cutoff = as_of
+            if isinstance(cutoff, str):
+                import datetime as _dt
+                cutoff = _dt.datetime.fromisoformat(cutoff).timestamp()
+            future = np.array([(d.mtime or 0) > cutoff
+                               for d in self.documents])
+            scores = np.where(future, -1e18, scores)
+            features = {k: np.where(future, 0.0, v)
+                        for k, v in features.items()}
         weights = dict(self.model["weights"])
         for key, delta in self.state["weight_deltas"].items():
             weights[key] = weights.get(key, 0.0) + delta
@@ -541,7 +620,7 @@ class PersonalBrain:
             * (0.25 if is_seed_skill(doc) and not include_seed_skills else 1.0)
             for doc in self.documents], dtype=np.float64)
         if len(trust_factor) == len(final):
-            final = np.where(final > 0, final * trust_factor, final)
+            final = final * trust_factor  # negative scores scale too
         query_terms = set(tokenise(query))
         # Maximal-marginal-relevance reordering: a context brief full of
         # near-identical documents wastes the agent's attention.
@@ -554,7 +633,11 @@ class PersonalBrain:
                 if order:
                     redundancy = float(np.max(
                         self.retriever.doc_emb[order] @ self.retriever.doc_emb[idx]))
-                value = final[idx] - diversity * max(0.0, redundancy) * abs(final[idx])
+                exposure = self.state.get("doc_exposure", {}).get(
+                    self.documents[idx].doc_id, 0)
+                value = (final[idx]
+                         - diversity * max(0.0, redundancy) * abs(final[idx])
+                         - 0.02 * abs(final[idx]) * min(exposure, 10) / 10)
                 if value > best_value:
                     best_idx, best_value = idx, value
             order.append(int(best_idx))
@@ -701,6 +784,26 @@ class PersonalBrain:
         row = self.retriever.doc_entity.getrow(idx)
         return [self.retriever.entity_names[j] for j in row.indices]
 
+    def recommend_skills(self, query: str, *, top_k: int = 3) -> list[dict]:
+        """Skill routing through the GNN: task embedding vs skill nodes."""
+        retriever = self.retriever
+        skill_idx = [i for i, d in enumerate(self.documents)
+                     if is_skill_doc(d) or is_seed_skill(d)]
+        if not skill_idx:
+            return []
+        if getattr(retriever, "gnn", None) is not None:
+            q = retriever.gnn.encode_query(retriever._gnn_query_input(retriever._embed([query])))[0]
+            scores = retriever.gnn_doc_emb[skill_idx] @ q
+            basis = "gnn"
+        else:  # cold-start fallback only
+            scores = retriever.doc_emb[skill_idx] @ retriever._embed([query])[0]
+            basis = "vector-fallback"
+        order = np.argsort(-scores)[:top_k]
+        return [{"doc_id": self.documents[skill_idx[j]].doc_id,
+                 "title": self.documents[skill_idx[j]].title,
+                 "score": round(float(scores[j]), 4), "basis": basis}
+                for j in order]
+
     # ---------------------------------------------------------------- learning
     def learn(self, query: str = "", *, used: list[str] | None = None,
               rejected: list[str] | None = None, outcome: str | None = None,
@@ -751,7 +854,7 @@ class PersonalBrain:
 
         def bump(table: str, key: str, amount: float) -> None:
             value = self.state[table].get(key, 0.0) + amount
-            self.state[table][key] = float(max(-2.0, min(2.0, value)))
+            self.state[table][key] = float(max(-1.0, min(1.0, value)))  # decay cap: anti-cocoon
 
         for doc_ids, sign in ((used, 1.0), (rejected, -1.0)):
             for doc_id in doc_ids:
@@ -790,12 +893,26 @@ class PersonalBrain:
         event = {"ts": _now(), "query": query, "used": used, "rejected": rejected,
                  "outcome": outcome, "note": note, "trace_id": trace_id,
                  "implicit": trace_id is not None}
+        # Feedback trains the GNN itself (incremental fine-tune), not
+        # just affinity counters.
+        gnn_tune = None
+        retriever = self.retriever
+        if (query and (used or rejected)
+                and getattr(retriever, "gnn", None) is not None):
+            pos = [self._doc_index[d] for d in used if d in self._doc_index]
+            neg = [self._doc_index[d] for d in rejected if d in self._doc_index]
+            if pos or neg:
+                gnn_tune = retriever.gnn.finetune_feedback(
+                    retriever._gnn_query_input(retriever._embed([query]))[0], pos, neg)
+                retriever.refresh_gnn_embeddings()
+                self._save_retriever_cache()
         self._audit("feedback", f"{query} used={used} rejected={rejected}")
         self.state["feedback"].append(event)
         self.state["feedback"] = self.state["feedback"][-500:]
         self.save()
         result = {"interactions": self.state["interactions"],
-                  "learned_from": {"used": used, "rejected": rejected}}
+                  "learned_from": {"used": used, "rejected": rejected},
+                  "gnn_finetune": gnn_tune}
         if trace_id is not None:
             result["trace_id"] = trace_id
             result["cited_doc_ids"] = trace["cited_doc_ids"]
@@ -1408,6 +1525,71 @@ class PersonalBrain:
         from . import reports
         return reports.doctor_e2e(self, keep=keep)
 
+    def decide(self, task: str) -> dict:
+        """Three-state gate: Recall / Clarify / Abstain."""
+        hits = self.rank(task, top_k=5)
+        if not hits or hits[0]["score"] <= 0:
+            return {"state": "Abstain", "reason": "no relevant material",
+                    "hits": hits}
+        top = hits[0]["score"]
+        runner = hits[1]["score"] if len(hits) > 1 else 0.0
+        confidence = top / (top + runner) if top + runner > 0 else 0.0
+        conflicts = [f for f in self.state.get("facts", [])
+                     if f.get("superseded_by")]
+        if confidence < 0.55:
+            return {"state": "Clarify",
+                    "reason": f"top hits too close (confidence {confidence:.2f})",
+                    "confidence": round(confidence, 4), "hits": hits}
+        return {"state": "Recall", "confidence": round(confidence, 4),
+                "superseded_facts": len(conflicts), "hits": hits}
+
+    def radar(self) -> dict:
+        """Brain Radar 认知巡检: contradictions, sourceless cycles, pollution."""
+        facts = self.state.get("facts", [])
+        contradictions = [{"fact": f.get("text"), "superseded_by": f.get("superseded_by")}
+                          for f in facts if f.get("superseded_by")]
+        # Sourceless cycles: doc reference cycles with no owner-file doc.
+        retriever = self.retriever
+        adj: dict[int, set] = {}
+        for a, b in retriever.fact_pairs:
+            adj.setdefault(a, set()).add(b); adj.setdefault(b, set()).add(a)
+        cycles = []
+        for a, nbrs in adj.items():
+            for b in nbrs:
+                common = nbrs & adj.get(b, set())
+                for c in common:
+                    if a < b < c:
+                        docs = [self.documents[i] for i in (a, b, c)]
+                        if all(getattr(d, "source", "") != "owner_file"
+                               for d in docs):
+                            cycles.append([d.doc_id for d in docs])
+        pollution = [{"doc_id": d.doc_id, "trust": round(doc_trust(d), 3),
+                      "risk_flags": list(getattr(d, "risk_flags", ()))}
+                     for d in self.documents
+                     if doc_trust(d) < 0.5 or getattr(d, "risk", 0)]
+        return {"contradictions": contradictions,
+                "sourceless_cycles": cycles[:20],
+                "pollution_sources": pollution[:50],
+                "counts": {"contradictions": len(contradictions),
+                           "sourceless_cycles": len(cycles),
+                           "pollution_sources": len(pollution)}}
+
+    def demo(self, task: str = "what should I focus on next") -> dict:
+        """One-command with/without-brain comparison."""
+        with_brain = self.rank(task, top_k=5)
+        weights = {k: (0.0 if k.startswith("gnn") else v)
+                   for k, v in self.model["weights"].items()}
+        scores, _ = self.retriever.query_features(
+            task, {**self.model, "weights": weights})
+        without = [{"doc_id": self.documents[int(j)].doc_id,
+                    "title": self.documents[int(j)].title}
+                   for j in np.argsort(-scores)[:5]]
+        return {"task": task,
+                "with_brain_gnn": [{"doc_id": h["doc_id"], "title": h["title"],
+                                    "score": h["score"]} for h in with_brain],
+                "without_gnn": without,
+                "decision": self.decide(task)["state"]}
+
     # ------------------------------------------------------------- context pack
     def context_pack(self, task: str, *, top_k: int = 6,
                      token_budget: int = 1800, max_tokens: int | None = None,
@@ -1442,7 +1624,7 @@ class PersonalBrain:
         # skills) at max_skill_hits: method material must not crowd out
         # facts about the person in a brief.
         pool = self.rank(task, top_k=max(top_k * 3, top_k + 4),
-                         explore=explore,
+                         explore=explore or top_k >= 10,  # 10% explore slot
                          include_seed_skills=include_seed_skills)
         hits, skill_hits = [], 0
         for hit in pool:

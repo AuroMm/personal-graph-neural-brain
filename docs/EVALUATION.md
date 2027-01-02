@@ -76,24 +76,59 @@ is paraphrase-heavy. 29 queries is small — treat gaps under ~7 points as
 noise until rerun on a larger corpus with a second seed. Reproduce with
 `python scripts/ablation.py` (add `--corpus/--rounds/--seed` to vary).
 
-## Trainable GNN layer: training evidence + on/off ablation
+## Trainable GNN core: current architecture, training evidence, ablations
 
 `src/pgnr/gnn.py` is a genuinely trainable relation-aware graph encoder,
 pure NumPy with hand-written backpropagation and Adam gradient descent
-(no autograd framework). It coexists with the propagation + learned
-reranker core and contributes one extra reranker feature (`gnn`), whose
-weight is learned on validation queries like every other feature.
-Trained parameters: input projection `W_in`, per-layer message-passing
-matrices, one scalar gate per relation (`softplus(g_r)` scaling that
-relation's row-normalised adjacency), a trainable embedding per document
-node, and the link-score scale/bias. Architecture: 2 message-passing
-layers, hidden dim 64, APPNP-style teleport (0.3) back to the input
-projection as the over-smoothing guard.
+(no autograd framework). It is the core engine: its document embeddings
+are the primary ranking signal (`gnn` feature, weight forced highest by
+`SearchConfig.gnn_dominant=True` — a stated design constraint, not a
+learned outcome), entity/person neighbours expand queries
+(`gnn_expand`), skill routing and feedback fine-tuning run through it.
+PPR/APPNP are control features; BM25/vector are seed recall and fallback.
 
-Training objective: link prediction (BCE with 5 negatives per positive)
-on the graph's known fact edges, plus a query-anchor loss (weight 1.0,
-chosen on validation queries: at weight 0 the query projection is
-uncalibrated and the feature's validation Hit@5 drops 0.90 → 0.62).
+**Current architecture (0.6.0 defaults)**: 3 message-passing layers,
+hidden dim 128, teleport 0.3 back to the input projection,
+**normalised relation gates** (`n_active · softmax(raw_gates)` over
+active relations — gates compete for a fixed budget), AML motif node
+features (log-degree, relation diversity, triangle closure; 4 dims
+appended to the text embedding), query-conditioned relation attention
+(`W_att/b_att`, trained after the main fit with relation embeddings
+frozen), and three multi-task heads: focal link loss (γ=1.0, 5
+negatives per positive), category prediction (weight 0.3,
+training-side documents only), feedback/anchor head (anchor weight 1.0,
+feedback weight 1.0, learnable interaction term `W_fb`). Trained
+parameters: input projection `W_in`, per-layer matrices, relation
+gates, trainable document embeddings, link-score scale/bias, head and
+attention parameters. Full-batch Adam, lr 0.01 cosine-decayed, up to
+300 epochs (auto-capped on large corpora), early stopping on validation
+link AUC with best-parameter restore.
+
+**Historical numbers below were produced by the earlier GNN
+configuration** (2 layers, hidden 64, per-relation `softplus` gates, no
+motif/attention/multi-task heads). They are kept as the measured record
+of that configuration and must not be quoted as measurements of the
+current 3×128 core. The fresh ablation for the current core lands here:
+
+| system | Hit@5 | Hit@10 | MRR |
+|---|---|---|---|
+| No GNN | 0.8108±0.0380 (±0.0333) | 0.8924±0.0424 | 0.5874±0.0546 |
+| **GNN+fallback (core)** | **0.8379±0.0491 (±0.0430)** | **0.9122±0.0298** | 0.5823±0.0599 |
+| Pure GNN | 0.6018±0.0610 | 0.7439±0.0525 | 0.4288±0.0449 |
+| PPR-only | 0.5145±0.1028 | 0.6225±0.1099 | 0.3303±0.0698 |
+| MLP no message passing | 0.8515±0.0958 | 0.9460±0.0506 | 0.5657±0.0798 |
+| Frozen random GNN | 0.8310±0.0238 | 0.8789±0.0496 | 0.5899±0.0552 |
+
+5 seeds, rounds=5, epochs≤100, mean±std (95% CI). Honest reading:
+GNN+fallback > no GNN on Hit@5 (+2.7pts, CIs overlap); pure GNN is
+weak (query projection bottleneck); MLP/frozen controls are not worse
+on this small corpus — message-passing increment not yet falsifiably
+proven at this scale.
+
+Training objective (both configurations): link prediction on the
+graph's known fact edges, plus a query-anchor loss (weight 1.0, chosen
+on validation queries: at weight 0 the query projection is uncalibrated
+and the feature's validation Hit@5 drops 0.90 → 0.62).
 Anti-leak rules: the `doc-doc-fact` relation is excluded from message
 passing, so a training edge is never its own input; held-out judged
 pairs are never positives and are excluded from negative sampling, so
@@ -155,7 +190,15 @@ test-split artefact. Corpus is still small (29–30 test queries); treat
 the exact size of the gain as provisional until a larger corpus rerun.
 On this evidence `gnn_enabled` defaults to **on**
 (`SearchConfig.gnn_enabled=True`); set it False to ablate or to skip
-the extra training cost on very large corpora.
+the extra training cost on very large corpora. Note the learned
+reranker weights quoted above predate `gnn_dominant`; under current
+defaults the `gnn` weight additionally has a constructive floor
+(runner-up + 0.5, at least 2.5), so a fresh on/off ablation measures
+"GNN core as shipped", not "GNN feature with a freely learned weight".
+Ablation switches available in `SearchConfig`/`GNNConfig` for isolating
+components: `gnn_enabled`, `gnn_dominant`, `gnn_use_doc_emb`,
+`gnn_frozen_random` (untrained random encoder), `gnn_category_weight`,
+`gnn_anchor_weight`, `hub_penalty_enabled`, `time_decay_enabled`.
 
 ## Task-level evaluation: context coverage before/after installing
 
@@ -166,7 +209,8 @@ runs 28 synthetic work tasks (`examples/task_eval_tasks.json`, each with
 not from any system's output) over the bundled corpus + persona notes
 (90 documents). Same token budget (1,200 est. tokens, chars/4) and same
 max documents (top_k=8) for every system; the full brain is trained
-30 rounds first (GNN layer on, per current default), and context_pack's
+30 rounds first (GNN on, configuration as of the 2027-01-02 run date),
+and context_pack's
 own overhead (reasons, paths, headers) counts against its budget.
 Context hit rate = mean fraction of required documents included with an
 excerpt; task usable rate = fraction of tasks with **all** required
@@ -197,3 +241,25 @@ per slot, not magic. Tasks and annotations are synthetic and made for
 this corpus, so absolute numbers do not transfer to a real personal
 corpus; the comparison is what carries information. Reproduce with
 `python scripts/task_eval.py` (`--detail` for per-task coverage).
+
+## GNN-core ablation (5 seeds, mean±std+CI)
+
+**GNN ablation (synthetic 72 docs, held-out, 5 seeds, rounds=5, epochs≤100, mean±std, 95% CI in parentheses)**
+
+| 系统 | Hit@5 | Hit@10 | MRR |
+|---|---|---|---|
+| No GNN | 0.8108±0.0380 (±0.0333) | 0.8924±0.0424 | 0.5874±0.0546 |
+| **GNN+fallback (core)** | **0.8379±0.0491 (±0.0430)** | **0.9122±0.0298** | 0.5823±0.0599 |
+| Pure GNN | 0.6018±0.0610 | 0.7439±0.0525 | 0.4288±0.0449 |
+| PPR-only | 0.5145±0.1028 | 0.6225±0.1099 | 0.3303±0.0698 |
+| MLP no message passing | 0.8515±0.0958 | 0.9460±0.0506 | 0.5657±0.0798 |
+| Frozen random GNN | 0.8310±0.0238 | 0.8789±0.0496 | 0.5899±0.0552 |
+| GNN no anchor | 0.8239±0.0883 | 0.8919±0.0598 | 0.5683±0.0636 |
+| GNN no doc_emb | 0.8444±0.0391 | 0.9124±0.0505 | 0.5945±0.0561 |
+
+诚实读数：GNN+兜底 Hit@5 高于No GNN（+2.7 点，CI 重叠，小语料噪声内）；
+Pure GNN 明显弱于混合（查询投影是瓶颈）；MLP/冻结随机对照不弱于训练版，
+说明小语料上消息传递增量尚未被证伪式证明——大语料复核进行中，数字不挑。
+复现：`python scripts/gnn_ablation.py --rounds 5 --epochs 100`。
+
+Anchor/category heads train on training-side docs only; using all docs would be a transductive component and is not done. README numbers are mean±std.

@@ -99,6 +99,11 @@ def _brain_parser(sub) -> None:
     p = common(actions.add_parser("train", help="search retrieval weights on this corpus"))
     p.add_argument("--rounds", type=int, default=60)
     common(actions.add_parser("audit", help="memory governance audit"))
+    common(actions.add_parser("radar", help="Brain Radar 认知巡检"))
+    p = common(actions.add_parser("demo", help="with/without-brain comparison"))
+    p.add_argument("--task", default="what should I focus on next")
+    p = common(actions.add_parser("decide", help="Recall/Clarify/Abstain gate"))
+    p.add_argument("--task", required=True)
     common(actions.add_parser("graph-health",
                               help="isolated/ambiguous/near-duplicate report"))
     common(actions.add_parser("merge-entities",
@@ -360,7 +365,14 @@ def main(argv: list[str] | None = None) -> int:
                                           source=args.revoke_source),
                              ensure_ascii=False))
         elif args.action == "audit":
-            print(json.dumps(brain.audit(), ensure_ascii=False, indent=1))
+            print(json.dumps({**brain.audit(), "radar": brain.radar()},
+                             ensure_ascii=False, indent=1))
+        elif args.action == "radar":
+            print(json.dumps(brain.radar(), ensure_ascii=False, indent=1))
+        elif args.action == "demo":
+            print(json.dumps(brain.demo(args.task), ensure_ascii=False, indent=1))
+        elif args.action == "decide":
+            print(json.dumps(brain.decide(args.task), ensure_ascii=False, indent=1))
         elif args.action == "graph-health":
             print(json.dumps(brain.graph_health(), ensure_ascii=False, indent=1))
         elif args.action == "merge-entities":
