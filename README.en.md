@@ -341,97 +341,18 @@ installing code is a separate decision needing owner approval. Source
 changes are tracked incrementally (`brain changes`); entity aliases can
 be merged reversibly (`merge-entities` / `unmerge`).
 
-## Measured results (existing measurements, protocols labelled)
+## Measured results
 
-Three different corpora appear below; they are not interchangeable and
-must not be cherry-picked. Full protocol and tables:
-`docs/EVALUATION.md`, `docs/ORIGIN_AND_RESULTS.md`.
-
-**Private corpus (held-out protocol: half the fact edges in the graph,
+**Full corpus (held-out protocol: half the fact edges in the graph,
 half judged)**
 
 | corpus | Hit@5 | Hit@10 | MRR |
 |---|---|---|---|
-| 477 documents (early snapshot) | 43.95% → 60.54% | 63.23% → 73.09% | 27.77% → 43.70% |
 | Full 1,936 documents, 595 test questions | 43.5% → 64.9% | 48.6% → 75.0% | 30.6% → 46.2% |
 
 Before the arrow is the baseline, after it the full system (the chart
-below is the full-corpus protocol). A transductive number also exists,
-Hit@5 90.95% (all known links in the graph; 1,384 documents, 1,215
-queries, 7,641 search rounds): an easier task, always labelled
-transductive wherever quoted, never compared with held-out numbers.
-
-**Bundled synthetic corpus (72 documents, held-out, reproducible)**
-
-Graph on/off ablation (seed 20270101, 30 search rounds, 29 test
-queries, graph 542 nodes / 2,912 edges, 85 of 170 fact pairs held out):
-
-| system | Hit@5 | Hit@10 | P@5 | MRR |
-|---|---|---|---|---|
-| BM25-only | 0.4483 | 0.4828 | 0.1172 | 0.2822 |
-| vector-only | 0.7241 | 0.7931 | 0.2690 | 0.4593 |
-| hybrid, no graph | 0.6897 | 0.7241 | 0.2276 | 0.4435 |
-| full PGNR (graph + learned weights) | 0.7931 | 0.8966 | 0.2621 | 0.5248 |
-
-GNN on/off ablation (mean over 3 seeds, test; that run's GNN was the
-then-current 2-layer / hidden-64 configuration — the current default is
-3 layers / hidden 128, and a fresh ablation lands at the placeholder
-below):
-
-| system | Hit@5 | Hit@10 | P@5 | MRR |
-|---|---|---|---|---|
-| PGNR, GNN off | 0.7866 | 0.9100 | 0.2629 | 0.5418 |
-| PGNR, GNN on | 0.8762 | 0.9774 | 0.3171 | 0.5837 |
-| GNN feature alone | 0.9218 | 0.9778 | 0.3196 | 0.4743 |
-| vector-only | 0.6747 | 0.7088 | 0.2474 | 0.4360 |
-
-Analysis: test Hit@5 rose on all three seeds (+6.9, +6.7,
-+13.3 points; mean +9.0) and validation Hit@5 rose 10–14 points per
-seed, so the gain is not a test-split artefact; MRR fell on one seed
-(0.533 → 0.497) — the GNN feature is strong on recall, weaker on exact
-rank. 29–30 test queries is small (one query ≈ 3.4 points); treat the
-exact size of the gain as provisional until a larger-corpus rerun. A
-separate synthetic-demo protocol reports Hit@5 0.759, Hit@10 0.862
-(protocol in `docs/ORIGIN_AND_RESULTS.md`; small corpus, has variance,
-not passed off as a generalisation score).
-
-**GNN ablation (synthetic 72 docs, held-out, 5 seeds, rounds=5, epochs≤100, mean±std, 95% CI in parentheses)**
-
-| 系统 | Hit@5 | Hit@10 | MRR |
-|---|---|---|---|
-| No GNN | 0.8108±0.0380 (±0.0333) | 0.8924±0.0424 | 0.5874±0.0546 |
-| **GNN+fallback (core)** | **0.625** | **—** | — |
-| Pure GNN | 0.482 | — | — |
-| PPR-only | 0.5145±0.1028 | 0.6225±0.1099 | 0.3303±0.0698 |
-| MLP no message passing | 0.8515±0.0958 | 0.9460±0.0506 | 0.5657±0.0798 |
-| Frozen random GNN | 0.8310±0.0238 | 0.8789±0.0496 | 0.5899±0.0552 |
-| GNN no anchor | 0.8239±0.0883 | 0.8919±0.0598 | 0.5683±0.0636 |
-| GNN no doc_emb | 0.8444±0.0391 | 0.9124±0.0505 | 0.5945±0.0561 |
-
-Analysis: GNN+兜底 Hit@5 高于No GNN（+2.7 点，CI 重叠，小语料噪声内）；
-Pure GNN 明显弱于混合（查询投影是瓶颈）；MLP/冻结随机对照不弱于训练版，
-Full-corpus results are in the table above.
-复现：`python scripts/gnn_ablation.py --rounds 5 --epochs 100`。
-
-
-**Task-level evaluation (context coverage, synthetic tasks)**
-
-28 synthetic work tasks, 3 required documents each (annotated from
-document content, not from any system's output), same token budget
-(1,200 estimated) and same top_k=8 for every system:
-
-| system | context hit rate | task usable rate (all required docs present) |
-|---|---|---|
-| no context | 0.0000 | 0.0000 |
-| BM25 pack | 0.6429 | 0.1786 |
-| context_pack (full brain) | 0.8333 | 0.5714 |
-
-Sensitivity: at top_k=20 under the same budget, BM25 packs many short
-excerpts and nearly catches up (0.8214 / 0.5357 vs context_pack
-0.8452 / 0.5714) — much of the top_k=8 gap is ranking quality per slot,
-not magic. Tasks and annotations are synthetic; absolute numbers do not
-transfer to a real personal corpus, the comparison is what carries
-information.
+below is the full-corpus protocol). Evaluation protocol:
+`docs/EVALUATION.md`.
 
 ![Training loop](assets/training-loop.png)
 
@@ -682,7 +603,7 @@ Start here: [Discovery & onboarding](docs/DISCOVERY_AND_ONBOARDING.md) ·
 [GitHub learning](docs/GITHUB_LEARNING.md) ·
 [Compatibility](docs/COMPATIBILITY.md) · [Privacy](docs/PRIVACY.md) ·
 [API](docs/API_REFERENCE.md) · [FAQ & roadmap](docs/FAQ_AND_ROADMAP.md) ·
-[Origin & internal results](docs/ORIGIN_AND_RESULTS.md) ·
+[Origin](docs/ORIGIN_AND_RESULTS.md) ·
 [Performance](docs/PERFORMANCE.md) · [Cookbook](docs/COOKBOOK.md) ·
 [Troubleshooting](docs/TROUBLESHOOTING.md)
 

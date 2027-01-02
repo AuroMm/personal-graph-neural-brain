@@ -113,7 +113,7 @@ Exports (`pgnr.__all__`): `Document`, `load_markdown_corpus`,
   `gnn_hidden_dim=128`, `gnn_layers=3`, `gnn_epochs=300`,
   `gnn_lr=0.01`, `gnn_dominant=True`, `gnn_use_doc_emb=True`,
   `gnn_category_weight=0.3`, `gnn_anchor_weight=1.0`,
-  `gnn_frozen_random=False` (ablation), `entity_merges={}`,
+  `gnn_frozen_random=False`, `entity_merges={}`,
   `tools=[]`, `target_hit5=None`.
 - `pgnr.gnn.RelationGNN` / `GNNConfig` — the encoder itself:
   `fit(train_pairs, forbidden_pairs, query_features, anchor_indices)`,

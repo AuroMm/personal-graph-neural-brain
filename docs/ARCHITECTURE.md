@@ -263,4 +263,4 @@ bm25/chunk_max/common_entity 1.0, rest 0.3) without searching.
   relevance source (judged queries, click logs, citation links).
 
 See `docs/aml-to-personal-brain.md` for the AML→personal-brain primitive
-mapping and `docs/EVALUATION.md` for ablations and protocols.
+mapping and `docs/EVALUATION.md` for the evaluation protocol.
