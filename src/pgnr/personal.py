@@ -169,22 +169,30 @@ def _dedupe(documents: list[Document]) -> tuple[list[Document], dict]:
             exact += 1
         by_hash[digest] = doc
     kept: list[Document] = []
-    shingles: list[set[str]] = []
+    shingle_sizes: list[int] = []
+    shingle_index: dict[str, list[int]] = {}
     near = 0
     for doc in by_hash.values():
         tokens = tokenise(doc.text)
         shingle = {" ".join(tokens[i:i + 4]) for i in range(max(len(tokens) - 3, 1))}
-        duplicate = False
-        for existing in shingles:
-            union = len(shingle | existing)
-            if union and len(shingle & existing) / union > 0.85:
-                duplicate = True
-                break
+        # Only documents sharing a shingle can be near-duplicates; count
+        # shared shingles through an inverted index instead of comparing
+        # against every kept document (O(n^2) on large corpora).
+        shared: dict[int, int] = {}
+        for s in shingle:
+            for idx in shingle_index.get(s, ()):
+                shared[idx] = shared.get(idx, 0) + 1
+        duplicate = any(
+            count / (len(shingle) + shingle_sizes[idx] - count) > 0.85
+            for idx, count in shared.items() if len(shingle) + shingle_sizes[idx] > count)
         if duplicate:
             near += 1
         else:
+            idx = len(kept)
             kept.append(doc)
-            shingles.append(shingle)
+            shingle_sizes.append(len(shingle))
+            for s in shingle:
+                shingle_index.setdefault(s, []).append(idx)
     return kept, {"input": len(documents), "kept": len(kept),
                   "exact_duplicates_removed": exact,
                   "near_duplicates_removed": near}

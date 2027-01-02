@@ -136,12 +136,22 @@ def discover(roots: list[str | Path] | None = None, *, max_depth: int = 3,
         seen.add(resolved)
         candidates.append(Candidate(resolved, kind, label, docs, size, sensitive, confidence, breakdown))
 
+    _ROOT_KINDS = {"memory": "memory", "skills": "skills", "custom-skills": "skills",
+                   "notes": "notes", "knowledge": "notes", "docs": "notes",
+                   "journal": "notes"}
     for root in roots:
         root = Path(root).expanduser()
         if not root.exists():
             continue
+        # The root itself may BE the material folder (e.g. --root ~/knowledge
+        # or --root ~/custom-skills): recognise it by name, or when no known
+        # layout inside it matched and it directly holds documents.
+        before = len(candidates)
         for rel, kind, label in _KNOWN_LAYOUTS:
             consider(root / rel, kind, label, "known-layout")
+        if root.is_dir() and (root.name in _ROOT_KINDS or len(candidates) == before):
+            kind = _ROOT_KINDS.get(root.name, "notes")
+            consider(root, kind, f"{root.name} (root folder)", "scanned")
         # Obsidian vaults anywhere shallow under the root.
         if root.is_dir():
             for dirpath, dirnames, _ in os.walk(root):

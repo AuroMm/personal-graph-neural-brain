@@ -10,12 +10,13 @@ know its person better with every task.
 记忆全部建图训练，干活前查上下文，干完喂反馈，越用越懂主人。
 """
 
+__version__ = "0.6.0"
+
 from .corpus import Document, load_markdown_corpus
 from .discovery import bundled_seed_skills, discover, install_skill, onboard
 from .personal import PersonalBrain, load_personal_sources
 from .pipeline import GraphRetriever, SearchConfig, retrieval_metrics, write_run_outputs
 
-__version__ = "0.6.0"
 __all__ = [
     "Document", "load_markdown_corpus", "load_personal_sources",
     "GraphRetriever", "SearchConfig", "PersonalBrain", "discover", "onboard", "install_skill", "bundled_seed_skills",

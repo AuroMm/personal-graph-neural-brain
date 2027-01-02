@@ -6,7 +6,7 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-blue.svg)](pyproject.toml)
-[![Tests](https://img.shields.io/badge/tests-22%20passing-brightgreen.svg)](tests/)
+[![Tests](https://img.shields.io/badge/tests-25%20passing-brightgreen.svg)](tests/)
 [![Local first](https://img.shields.io/badge/local--first-no%20API%20key-purple.svg)](docs/PRIVACY.md)
 
 ## 基于反洗钱图神经网络训练的 Agent Skill —— 李靖提出
@@ -188,7 +188,7 @@ MMR多样性重排、离线交互图谱导出。
 
 ## 种子技能库：装上就有东西练
 
-别人没有我学的东西，拿什么练？所以包里带了 `src/pgnr/seed-skills/`（随pip包一起安装）：20项种子技能，
+别人没有我学的东西，拿什么练？所以包里带了 `src/pgnr/seed-skills/`（随pip包一起安装）：21项种子技能，
 是我把自己已有的技能蒸馏成的原创技能文档——混合检索、图传播、种子召回、
 记忆治理、上下文工程、反洗钱图思维、风险控制、决策框架、错题分析、评估纪律、
 安全审计、隐私边界、数据管线、文档手艺、数据可视化、智能体工作流、中文理解、
@@ -216,7 +216,7 @@ pgnr learn ingest --repo owner/name
 |---|---|---|---|
 | 关系传播（图） | ✅ PPR/APPNP+关系权重 | ❌ 只有相似度 | 部分 |
 | 自动识别主人材料 | ✅ 发现+同意门 | ❌ 手动喂 | ❌ |
-| 种子技能开箱练 | ✅ 20项 | ❌ | ❌ |
+| 种子技能开箱练 | ✅ 21项 | ❌ | ❌ |
 | 去GitHub持续学习 | ✅ 条件任务 | ❌ | ❌ |
 | 数据不出机器 | ✅ 本地优先 | 看部署 | ❌ |
 | 可遗忘/可审计 | ✅ | 部分 | 部分 |

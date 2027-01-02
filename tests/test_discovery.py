@@ -75,3 +75,17 @@ def test_packaged_skill_copy_in_sync():
     root = Path(__file__).resolve().parents[1]
     assert (root / "SKILL.md").read_text(encoding="utf-8") == \
         (root / "src/pgnr/SKILL.md").read_text(encoding="utf-8")
+
+
+def test_discover_root_is_material_folder():
+    """--root pointing AT the knowledge/skills folder must find its docs."""
+    import tempfile
+    from pathlib import Path
+    from pgnr.discovery import discover
+    with tempfile.TemporaryDirectory() as d:
+        kb = Path(d) / "knowledge"
+        kb.mkdir()
+        (kb / "a.md").write_text("# A\n" + "content " * 10, encoding="utf-8")
+        (kb / "b.md").write_text("# B\n" + "other " * 10, encoding="utf-8")
+        result = discover([kb])
+        assert result["total_documents"] == 2, result

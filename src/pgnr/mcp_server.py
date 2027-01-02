@@ -14,6 +14,7 @@ import json
 import os
 import sys
 
+from . import __version__
 from .personal import PersonalBrain
 
 TOOLS = [
@@ -77,7 +78,7 @@ def handle(brain: PersonalBrain, request: dict) -> dict | None:
     if method == "initialize":
         result = {"protocolVersion": "2024-11-05",
                   "capabilities": {"tools": {}},
-                  "serverInfo": {"name": "pgnr-personal-brain", "version": "0.3.0"}}
+                  "serverInfo": {"name": "pgnr-personal-brain", "version": __version__}}
     elif method == "ping":
         result = {}
     elif method == "tools/list":

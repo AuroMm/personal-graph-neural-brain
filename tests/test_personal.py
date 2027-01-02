@@ -91,3 +91,17 @@ def test_vanishing_file_does_not_crash(tmp_path=None):
         (root / "a.md").write_text("# A\n" + "real content here " * 5, encoding="utf-8")
         docs = load_personal_sources([root, root / "gone.md"])
         assert len(docs) == 1
+
+
+def test_dedupe_scales_and_still_catches_near_duplicates():
+    import time
+    from pgnr.corpus import Document
+    from pgnr.personal import _dedupe
+    docs = [Document(f"d{i}", "cat", f"T{i}", (), " ".join(f"w{i}_{j}" for j in range(60)))
+            for i in range(3000)]
+    docs.append(Document("dup", "cat", "T0", (), docs[0].text + " extra"))
+    start = time.time()
+    kept, report = _dedupe(docs)
+    assert time.time() - start < 10
+    assert report["near_duplicates_removed"] == 1, report
+    assert len(kept) == 3000
