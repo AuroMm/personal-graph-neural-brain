@@ -13,7 +13,7 @@
 - Pinned issue: "Show us your maturity score" — users post profile output.
 
 ## One-liner install
-pip install personal-graph-neural-retrieval && pgnr discover && pgnr onboard --yes
+pip install "git+https://github.com/AuroMm/personal-graph-neural-brain.git" && pgnr discover && pgnr onboard --yes
 
 ## Announcement (CN)
 我把反洗钱图神经网络那套搬到了个人智能体上：实体、关系、传播、种子扩散、

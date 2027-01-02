@@ -13,10 +13,29 @@ from pathlib import Path
 
 _SECRET_PATTERNS = [
     re.compile(r"sk-[A-Za-z0-9_\-]{16,}"),
+    re.compile(r"ghp_[A-Za-z0-9]{20,}"),
+    re.compile(r"github_pat_[A-Za-z0-9_]{20,}"),
+    re.compile(r"AKIA[0-9A-Z]{16}"),
+    re.compile(r"(?i)Bearer\s+[A-Za-z0-9._\-]{10,}"),
+    re.compile(r"eyJ[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{5,}"),  # JWT
     re.compile(r"(?i)(api[_-]?key|access[_-]?token|secret|password)\s*[:=]\s*\S+"),
+    re.compile(r"(?:密码|口令|密钥)\s*[:：=]\s*\S+"),
     re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?-----END [A-Z ]*PRIVATE KEY-----", re.S),
     re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b"),
 ]
+
+# Secret-looking names are excluded by name at every layer (discovery AND
+# ingestion) and never opened.  Any path segment may trigger it, so a
+# ``secrets/`` directory protects everything under it.
+SENSITIVE_NAME = re.compile(
+    r"(\.env|secret|credential|password|passwd|api[_-]?key|token|"
+    r"\.pem$|\.key$|id_rsa|id_ed25519|\.p12$|wallet|seed[_-]?phrase)",
+    re.I)
+
+
+def is_sensitive_path(path: str | Path) -> bool:
+    """True if any segment of *path* looks secret-bearing."""
+    return any(SENSITIVE_NAME.search(part) for part in Path(path).parts)
 
 _SKIP_DIRS = {".git", "__pycache__", "node_modules", ".venv", "venv", "site-packages"}
 
@@ -65,9 +84,10 @@ def load_markdown_corpus(root: str | Path, *, max_chars: int = 20_000) -> list[D
 
     documents: list[Document] = []
     for dirpath, dirnames, filenames in os.walk(root):
-        dirnames[:] = sorted(d for d in dirnames if d not in _SKIP_DIRS and not d.startswith("."))
+        dirnames[:] = sorted(d for d in dirnames if d not in _SKIP_DIRS
+                             and not d.startswith(".") and not is_sensitive_path(d))
         for filename in sorted(filenames):
-            if not filename.lower().endswith(".md"):
+            if not filename.lower().endswith(".md") or is_sensitive_path(filename):
                 continue
             path = Path(dirpath) / filename
             try:

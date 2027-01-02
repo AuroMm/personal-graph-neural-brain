@@ -10,3 +10,5 @@ artifacts/
 .env
 *.npz
 *.npy
+.pgnr/
+*.pkl

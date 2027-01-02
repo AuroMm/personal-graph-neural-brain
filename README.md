@@ -1,12 +1,14 @@
 # Personal Graph Neural Brain（个人图神经大脑）
 
+**基于反洗钱图神经网络训练的 Agent Skill · 李靖提出**
+
 ![Personal Graph Neural Brain](assets/banner.svg)
 
-![60-second demo](assets/demo.gif)
+![demo](assets/demo.gif)
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-blue.svg)](pyproject.toml)
-[![Tests](https://img.shields.io/badge/tests-27%20passing-brightgreen.svg)](tests/)
+[![Tests](https://img.shields.io/badge/tests-36%20passing-brightgreen.svg)](tests/)
 [![Local first](https://img.shields.io/badge/local--first-no%20API%20key-purple.svg)](docs/PRIVACY.md)
 
 ## 基于反洗钱图神经网络训练的 Agent Skill<br>李靖提出
@@ -20,7 +22,9 @@
 > graph-neural-network training**, transferred to a personal agent.
 
 **一句话**：装上它，智能体先自动识别主人的记忆、技能、笔记、对话，
-同意后全部建图训练；干活前查图，干完喂反馈，越用越懂这个人。
+同意后全部摄入、去重后建图训练；干活前查图，干完喂反馈，越用越懂这个人。
+
+适合谁：已经给智能体攒了记忆、技能或笔记，想让它真正用起这些积累的人。
 
 ## 反洗钱 → 个人智能体：方法迁移对照
 
@@ -36,14 +40,17 @@
 | 案件证据链可审计 | 每条推荐给出理由、引用 doc_id 可审计 |
 | 合规边界：数据不出域、权限受控 | 本地优先：数据不出机器、主人可遗忘 |
 
-## 装上就自己练
+## 装上就自己练（同意后）
+
+不想敲命令？把本仓库的 `SKILL.md` 发给你的智能体，对它说
+「按这个 Skill 给自己装上」，它会自己安装、识别、请你确认清单、然后训练。
 
 ```bash
 pip install "git+https://github.com/AuroMm/personal-graph-neural-brain.git"
 
 pgnr discover --deep            # 只读识别：记忆/技能/笔记/对话，列清单
 pgnr onboard --yes --rounds 60  # 主人同意后：全部摄入、建图、训练、验收
-pgnr brain interview            # 冷启动访谈 5 问，第一天就懂偏好
+pgnr brain interview            # 冷启动访谈 5 问，第一天就记住偏好
 pgnr brain context --task "准备定价决策"  # 干活前：带出处的上下文包
 pgnr learn plan                 # 条件触发：去 GitHub 学 AI Agent
 ```
@@ -58,8 +65,9 @@ pgnr learn plan                 # 条件触发：去 GitHub 学 AI Agent
   （八轨轮换、60 分才采纳、审计后入图）；装代码需主人批准。
 
 接入：根目录 `SKILL.md` 放进技能目录，或 `pgnr install --target <技能目录>`，
-或 MCP（`pgnr-mcp`）、CLI、Python API、HTTP。主流智能体都能装；
-纯聊天产品只能贴方法说明。细节见 `integrations/` 与 `docs/COMPATIBILITY.md`。
+或 MCP（`pgnr-mcp`）、CLI、Python API、HTTP。OpenClaw、Claude Code、Codex、
+Cursor、MCP 客户端均可装；纯聊天产品只能贴方法说明。
+细节见 `integrations/` 与 `docs/COMPATIBILITY.md`。
 
 ## 训练过程
 
@@ -72,15 +80,22 @@ pgnr learn plan                 # 条件触发：去 GitHub 学 AI Agent
 - 练的是图传播检索参数（关系权重、种子召回、传播强度、重排权重），
   在主人自己的语料上用留出协议搜索；不是反向传播训神经网络权重。
   数学形式与可训练 GNN 扩展见 `docs/ARCHITECTURE.md`。
-- 内部实测（私人语料）：留出协议 Hit@5 43.95%→60.54%、MRR 27.77%→43.70%。
-  仓库合成语料：Hit@5 0.759、Hit@10 0.862（小语料有方差，口径见
-  `docs/ORIGIN_AND_RESULTS.md`，不挑数、不冒充泛化成绩）。
-- 成熟度分衡量材料覆盖与反馈吸收，不是意识。本地优先：无遥测、无密钥、
-  数据不出机器，删状态目录即回到“刚认识”。
+- 内部实测（私人语料，留出协议）：477 篇时 Hit@5 43.95%→60.54%、
+  MRR 27.77%→43.70%；全量 1,936 篇、595 个测试问题时 Hit@5 43.5%→64.9%、
+  Hit@10 48.6%→75.0%、MRR 30.6%→46.2%（上图即此口径：事实边一半建图、
+  一半判分）。仓库合成语料：Hit@5 0.759、Hit@10 0.862（小语料有方差，
+  口径见 `docs/ORIGIN_AND_RESULTS.md`，不挑数、不冒充泛化成绩）。
+- 每篇摄入截断 20,000 字符、过短与近重复文档去重，实体与人物节点有上限；
+  规模上限与降级见 `docs/ARCHITECTURE.md`。
+- 成熟度分衡量材料覆盖与反馈吸收，不是意识。核心本地运行：无遥测、无密钥、
+  数据不出机器；GitHub 学习与 HTTP 接口是显式开启的例外。
+  删状态目录即回到“刚认识”。
+
+装上了？欢迎 Star 支持，并在 Issue 里晒你的成熟度分和语料规模。
 
 ## 文档
 
-[识别与入驻](docs/DISCOVERY_AND_ONBOARDING.md) ·
+新手先看：[识别与入驻](docs/DISCOVERY_AND_ONBOARDING.md) ·
 [个人大脑](docs/PERSONAL_BRAIN.md) · [架构](docs/ARCHITECTURE.md) ·
 [评估协议](docs/EVALUATION.md) · [GitHub 学习](docs/GITHUB_LEARNING.md) ·
 [兼容性](docs/COMPATIBILITY.md) · [隐私](docs/PRIVACY.md) ·

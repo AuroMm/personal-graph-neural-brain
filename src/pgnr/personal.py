@@ -40,7 +40,7 @@ from pathlib import Path
 
 import numpy as np
 
-from .corpus import Document, sanitise
+from .corpus import Document, is_sensitive_path, sanitise
 from .intelligence import (export_graph_html, extract_decisions,
                            extract_explicit, extract_open_loops)
 from .pipeline import GraphRetriever, SearchConfig, tokenise, write_run_outputs
@@ -77,13 +77,16 @@ def load_personal_sources(sources: list[str | Path]) -> list[Document]:
             continue  # source vanished: skip it, other sources still load
         files: list[Path] = []
         if source.is_file():
-            files = [source]
+            # Even an explicitly named secret-looking file is never opened.
+            files = [] if is_sensitive_path(source) else [source]
         else:
             for dirpath, dirnames, filenames in os.walk(source):
                 dirnames[:] = sorted(d for d in dirnames
-                                     if d not in _SKIP_DIRS and not d.startswith("."))
+                                     if d not in _SKIP_DIRS and not d.startswith(".")
+                                     and not is_sensitive_path(d))
                 files.extend(Path(dirpath) / f for f in sorted(filenames)
-                             if Path(f).suffix.lower() in (".md", ".txt", ".jsonl", ".json"))
+                             if Path(f).suffix.lower() in (".md", ".txt", ".jsonl", ".json")
+                             and not is_sensitive_path(Path(dirpath) / f))
         for path in files:
             text = _read_source_file(path)
             if not text or len(text.strip()) < 20:
@@ -91,13 +94,17 @@ def load_personal_sources(sources: list[str | Path]) -> list[Document]:
             text = sanitise(text)[:20_000]
             headings = tuple(h.strip() for h in re.findall(r"^#{1,3}\s+(.+)$", text, re.M))
             title = headings[0] if headings else path.stem.replace("-", " ").replace("_", " ")
+            # Short hash of the source path namespaces doc_ids, so two
+            # sources both named e.g. "notes" cannot collide.
+            ns = hashlib.sha1(str(source.resolve()).encode()).hexdigest()[:8]
             if source.is_dir():
                 rel = path.relative_to(source).as_posix()
                 parts = rel.split("/")
                 label = parts[0] if len(parts) > 1 else source.name
-                doc_id = f"{source.name}/{rel}"
+                doc_id = f"{ns}/{source.name}/{rel}"
             else:
-                label, doc_id = source.parent.name or "root", path.name
+                label = source.parent.name or "root"
+                doc_id = f"{ns}/{path.name}"
             documents.append(Document(doc_id, label, title, headings, text,
                                       mtime=(path.stat().st_mtime if path.exists() else 0.0)))
     if not documents:
@@ -207,6 +214,8 @@ def _source_fingerprint(sources: list[str]) -> str:
     edits to root-level files (MEMORY.md, skills, notes folders).
     """
     h = hashlib.sha1()
+    from . import __version__  # code/tokeniser changes must bust the cache
+    h.update(f"pgnr/{__version__}\n".encode())
     for source in sources:
         root = Path(source).expanduser()
         try:
@@ -275,11 +284,11 @@ class PersonalBrain:
         self.state_dir.mkdir(parents=True, exist_ok=True)
         self.learning_rate = learning_rate
         self.decay = decay
+        self.state = self._load_state()  # fail fast on corrupt state
         self.documents, self.dedupe_report = _load_documents_cached(
             self.sources, self.state_dir)
         self.retriever = self._load_retriever_cached()
         self.model = model or self._load_saved_model() or json.loads(json.dumps(DEFAULT_MODEL))
-        self.state = self._load_state()
         self._doc_index = {d.doc_id: i for i, d in enumerate(self.documents)}
         if "manifest" not in self.state:
             self.state["manifest"] = self._source_manifest()
@@ -318,12 +327,8 @@ class PersonalBrain:
             pass
         return retriever
 
-    def _load_state(self) -> dict:
-        if self._state_path.exists():
-            try:
-                return json.loads(self._state_path.read_text(encoding="utf-8"))
-            except (json.JSONDecodeError, OSError):
-                pass
+    @staticmethod
+    def _default_state() -> dict:
         return {
             "version": 1, "created_at": _now(), "interactions": 0,
             "facts": [], "feedback": [],
@@ -331,6 +336,31 @@ class PersonalBrain:
             "weight_deltas": {}, "topic_counts": {},
             "audit_log": [], "consent": None, "manifest": {},
         }
+
+    def _load_state(self) -> dict:
+        if self._state_path.exists():
+            try:
+                loaded = json.loads(self._state_path.read_text(encoding="utf-8"))
+                if not isinstance(loaded, dict):
+                    raise ValueError("state is not a JSON object")
+            except (json.JSONDecodeError, OSError, ValueError) as exc:
+                # Never silently zero a person's learned state: preserve the
+                # corrupt file for recovery and fail loudly.
+                backup = self._state_path.with_suffix(".json.corrupt")
+                try:
+                    os.replace(self._state_path, backup)
+                except OSError:
+                    backup = self._state_path
+                raise RuntimeError(
+                    f"brain state corrupt ({exc}); preserved at {backup} — "
+                    "restore it or delete it to start fresh") from exc
+            state = self._default_state()
+            state.update(loaded)  # deep-merge defaults: fill missing keys
+            for key, default in self._default_state().items():
+                if isinstance(default, dict) and isinstance(state.get(key), dict):
+                    merged = dict(default); merged.update(state[key]); state[key] = merged
+            return state
+        return self._default_state()
 
     def _audit(self, action: str, detail: str = "") -> None:
         self.state.setdefault("audit_log", []).append(
@@ -389,6 +419,13 @@ class PersonalBrain:
             weights[key] = weights.get(key, 0.0) + delta
         adjusted = sum(weights.get(k, 0.0) * features[k] for k in features)
         boost = self._affinity_boost()
+        # Scale affinities to the score range: one feedback step (0.15)
+        # should move a document by ~10% of the top score, not ~1%.
+        # Capped at 35% of top so feedback cannot drown relevance.
+        top = float(np.max(adjusted)) if len(adjusted) else 0.0
+        if top > 0:
+            boost = np.clip(boost * (0.10 * top / self.learning_rate),
+                            -0.35 * top, 0.35 * top)
         final = adjusted + boost
         query_terms = set(tokenise(query))
         # Maximal-marginal-relevance reordering: a context brief full of
@@ -485,7 +522,7 @@ class PersonalBrain:
                     gradient = float(np.mean(values[pos]) - np.mean(values[top]))
                 elif neg:
                     gradient = float(-np.mean(values[neg]))
-                delta = self.state["weight_deltas"].get(key, 0.0) + lr * gradient
+                delta = self.state["weight_deltas"].get(key, 0.0) + 3.0 * lr * gradient
                 self.state["weight_deltas"][key] = float(max(-1.0, min(1.0, delta)))
 
         for term in tokenise(query):
@@ -528,6 +565,8 @@ class PersonalBrain:
 
     def forget(self, target: str) -> dict:
         """Forget a fact (by id or substring) or reset a topic's affinities."""
+        if not target or len(target.strip()) < 2:
+            raise ValueError("forget target too short: refusing to match everything")
         removed = []
         kept = []
         for fact in self.state["facts"]:
@@ -544,6 +583,13 @@ class PersonalBrain:
                     del self.state[table][key]
                     reset += 1
         self.save()
+        # Cached documents/retriever hold a full corpus copy; forgetting
+        # must not leave it behind on disk.
+        for cache_name in ("documents.pkl", "retriever.pkl"):
+            try:
+                (self.state_dir / cache_name).unlink()
+            except OSError:
+                pass
         return {"forgot_facts": removed, "reset_affinities": reset}
 
     # ----------------------------------------------------------------- profile
@@ -677,7 +723,7 @@ class PersonalBrain:
             files = [path] if path.is_file() else [
                 p for p in path.rglob("*")
                 if p.is_file() and p.suffix.lower() in (".md", ".txt", ".jsonl", ".json")
-                and "__pycache__" not in p.parts]
+                and "__pycache__" not in p.parts and not is_sensitive_path(p)]
             for file in files:
                 try:
                     digest = hashlib.sha1(file.read_bytes()).hexdigest()[:16]

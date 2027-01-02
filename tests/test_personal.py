@@ -18,17 +18,18 @@ def test_feedback_moves_ranking_toward_used_material():
     with tempfile.TemporaryDirectory() as tmp:
         brain = _brain(tmp)
         query = "what should we charge retailers and how do we keep them"
+        used_id = next(d.doc_id for d in brain.documents
+                       if d.doc_id.endswith("persona/projects/pricing-strategy.md"))
+        rejected_id = next(d.doc_id for d in brain.documents
+                           if d.doc_id.endswith("persona/learning/spanish-practice.md"))
         before = {h["doc_id"]: h["score"] for h in brain.rank(query, top_k=18)}
         for _ in range(6):
-            brain.learn(query,
-                        used=["persona/projects/pricing-strategy.md"],
-                        rejected=["persona/learning/spanish-practice.md"])
+            brain.learn(query, used=[used_id], rejected=[rejected_id])
         after_hits = brain.rank(query, top_k=18)
         after = {h["doc_id"]: h["score"] for h in after_hits}
-        assert after["persona/projects/pricing-strategy.md"] > \
-            before["persona/projects/pricing-strategy.md"]
+        assert after[used_id] > before[used_id]
         boost = {h["doc_id"]: h["personal_boost"] for h in after_hits}
-        assert boost["persona/projects/pricing-strategy.md"] > 0
+        assert boost[used_id] > 0
         assert brain.state["interactions"] == 6
 
 
@@ -60,7 +61,9 @@ def test_state_persists_across_restarts():
     with tempfile.TemporaryDirectory() as tmp:
         brain = _brain(tmp)
         brain.remember("launch goal", kind="goal")
-        brain.learn("pricing", used=["persona/projects/pricing-strategy.md"])
+        used_id = next(d.doc_id for d in brain.documents
+                       if d.doc_id.endswith("pricing-strategy.md"))
+        brain.learn("pricing", used=[used_id])
         reopened = _brain(tmp)
         assert reopened.state["interactions"] == 1
         assert reopened.profile()["explicit_memory"]["goal"]

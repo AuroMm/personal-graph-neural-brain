@@ -29,16 +29,12 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from .corpus import SENSITIVE_NAME as _SENSITIVE, is_sensitive_path
 from .personal import PersonalBrain
 
 _DOC_SUFFIXES = {".md", ".txt", ".jsonl", ".json"}
 _SKIP_DIRS = {".git", "__pycache__", "node_modules", ".venv", "venv",
               "site-packages", ".cache", "dist", "build", ".next"}
-_SENSITIVE = re.compile(
-    r"(\.env|secret|credential|password|passwd|api[_-]?key|token|"
-    r"\.pem$|\.key$|id_rsa|id_ed25519|\.p12$|wallet|seed[_-]?phrase)",
-    re.I)
-
 # Well-known agent layouts.  (relative path, kind, label)
 _KNOWN_LAYOUTS: list[tuple[str, str, str]] = [
     # OpenClaw-style workspaces
@@ -85,14 +81,15 @@ def _inventory(path: Path) -> tuple[int, int, int, dict]:
     docs = size = sensitive = 0
     breakdown: dict[str, int] = {}
     if path.is_file():
-        if _SENSITIVE.search(path.name):
+        if is_sensitive_path(path):
             return 0, 0, 1, breakdown
         ok = path.suffix.lower() in _DOC_SUFFIXES
         return (1, path.stat().st_size if path.exists() else 0, 0, breakdown) if ok else (0, 0, 0, breakdown)
     for dirpath, dirnames, filenames in os.walk(path):
-        dirnames[:] = [d for d in dirnames if d not in _SKIP_DIRS and not d.startswith(".")]
+        dirnames[:] = [d for d in dirnames if d not in _SKIP_DIRS
+                       and not d.startswith(".") and not is_sensitive_path(d)]
         for name in filenames:
-            if _SENSITIVE.search(name):
+            if is_sensitive_path(Path(dirpath) / name):
                 sensitive += 1
                 continue
             if Path(name).suffix.lower() in _DOC_SUFFIXES:
@@ -115,6 +112,7 @@ def discover(roots: list[str | Path] | None = None, *, max_depth: int = 3,
     by kind then size, with totals, so the agent can show the person exactly
     what it found and ask before ingesting anything.
     """
+    explicit_roots = roots is not None
     if roots is None:
         roots = [Path.cwd(), Path.home()]
     seen: set[str] = set()
@@ -149,7 +147,10 @@ def discover(roots: list[str | Path] | None = None, *, max_depth: int = 3,
         before = len(candidates)
         for rel, kind, label in _KNOWN_LAYOUTS:
             consider(root / rel, kind, label, "known-layout")
-        if root.is_dir() and (root.name in _ROOT_KINDS or len(candidates) == before):
+        # Root-itself fallback only for explicit --root: default roots
+        # (cwd + home) must never turn the whole home directory into a
+        # candidate just because no known layout matched.
+        if explicit_roots and root.is_dir() and (root.name in _ROOT_KINDS or len(candidates) == before):
             kind = _ROOT_KINDS.get(root.name, "notes")
             consider(root, kind, f"{root.name} (root folder)", "scanned")
         # Obsidian vaults anywhere shallow under the root.
@@ -218,9 +219,28 @@ def onboard(sources: list[str | Path], state_dir: str | Path = ".pgnr", *,
     seed = bundled_seed_skills() if include_seed else None
     if seed is not None and str(seed) not in [str(s) for s in sources]:
         sources.append(seed)
-        log(f"including bundled seed skills: {seed}")
+        log(f"including bundled seed skills (part of the consented source "
+            f"list below): {seed}")
+    # Consent is recorded BEFORE anything is ingested, and the recorded
+    # list includes the bundled seed skills — no silent additions.
+    consent_sources = [str(Path(s).expanduser()) for s in sources]
+    state_path = Path(state_dir).expanduser()
+    state_path.mkdir(parents=True, exist_ok=True)
+    state_file = state_path / "brain_state.json"
+    existing = {}
+    if state_file.exists():
+        try:
+            existing = json.loads(state_file.read_text(encoding="utf-8"))
+        except (json.JSONDecodeError, OSError) as exc:
+            backup = state_file.with_suffix(".json.corrupt")
+            os.replace(state_file, backup)
+            raise RuntimeError(
+                f"brain state corrupt ({exc}); preserved at {backup}") from exc
+    existing["consent"] = {"ts": time.strftime("%Y-%m-%d %H:%M:%S"),
+                           "sources": consent_sources, "note": "onboard"}
+    state_file.write_text(json.dumps(existing, ensure_ascii=False, indent=1),
+                          encoding="utf-8")
     brain = PersonalBrain(sources, state_dir)
-    brain.record_consent([str(s) for s in sources], note="onboard")
     stats = brain.retriever.graph_stats
     log(f"ingested {stats['documents']} documents -> graph with "
         f"{stats['nodes']} nodes, {stats['edges']} edges, "
@@ -296,7 +316,7 @@ def _deep_scan(path: Path, *, sample: int = 40) -> dict:
     files = [path] if path.is_file() else [
         p for p in path.rglob("*")
         if p.is_file() and p.suffix.lower() in _DOC_SUFFIXES
-        and not _SENSITIVE.search(p.name)][:sample]
+        and not is_sensitive_path(p)][:sample]
     headings: _Counter = _Counter()
     newest = 0.0
     cjk = latin = 0

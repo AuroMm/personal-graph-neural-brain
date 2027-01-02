@@ -101,7 +101,7 @@ def export_graph_html(brain, path: str | Path, *, max_nodes: int = 220) -> Path:
         da, db = brain.documents[a].doc_id, brain.documents[b].doc_id
         if da in index and db in index:
             edges.append({"a": index[da], "b": index[db]})
-    data = json.dumps({"nodes": nodes, "edges": edges}, ensure_ascii=False)
+    data = json.dumps({"nodes": nodes, "edges": edges}, ensure_ascii=False).replace("</", "<\\/")
     legend = "".join(
         f'<span style="color:{colour[c]}">●</span> {html.escape(c)}&nbsp;&nbsp;'
         for c in categories)

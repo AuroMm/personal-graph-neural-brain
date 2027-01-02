@@ -65,7 +65,7 @@ def should_learn(profile: dict, *, days_since_last_round: float | None = None,
     elif days_since_last_round >= cadence_days:
         reasons.append(f"{days_since_last_round:.0f} days since last round "
                        f"(cadence {cadence_days:.0f}d)")
-    feedback = profile.get("interactions", 0)
+    feedback = profile.get("interactions_learned_from", profile.get("interactions", 0))
     if feedback >= 20 and maturity < 70:
         reasons.append("feedback is flowing but maturity is mid-range — "
                        "new methods can still move the needle")
@@ -164,10 +164,28 @@ def plan_learning(profile: dict, *, rounds: int = 5,
                           "rebuild brain; smoke query the new material",
                           "report: learned / verified / connected / still missing"],
             "schedule_examples": {
-                "cron": "0 9 * * 1  pgnr learn run --rounds 5 --state ~/.pgnr",
+                "cron": "0 9 * * 1  pgnr learn plan --rounds 5 --state ~/.pgnr",
                 "note": "Weekly by default; daily is fine for power users. "
                         "Learning reads public docs; installing code needs "
                         "the person's approval."}}
+
+
+_REPO_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*/[A-Za-z0-9][A-Za-z0-9_.-]*$")
+_MAX_DOWNLOAD = 200 * 1024
+
+
+def _fetch_capped(url: str, fetcher=None) -> bytes:
+    """Fetch at most _MAX_DOWNLOAD bytes (streaming, never unbounded)."""
+    if fetcher is not None:
+        data = fetcher(url)
+        if isinstance(data, str):
+            data = data.encode()
+        return data[:_MAX_DOWNLOAD]
+    request = urllib.request.Request(
+        url, headers={"Accept": "application/vnd.github+json",
+                      "User-Agent": "pgnr-personal-brain"})
+    with urllib.request.urlopen(request, timeout=20) as response:
+        return response.read(_MAX_DOWNLOAD)
 
 
 def ingest_repo_note(full_name: str, dest_dir: str | Path, *,
@@ -176,12 +194,20 @@ def ingest_repo_note(full_name: str, dest_dir: str | Path, *,
 
     Provenance header first, content capped, credentials redacted by the
     brain's sanitiser at ingestion.  This is reading, not installing.
+    The repo name is validated, the repo is audited first (archived repos
+    are refused), and downloads are size-capped while streaming.
     """
+    if not _REPO_NAME.match(full_name) or ".." in full_name:
+        raise ValueError(f"invalid repo name (want owner/name): {full_name!r}")
+    meta_raw = _fetch_capped(f"https://api.github.com/repos/{full_name}", fetcher)
+    try:
+        meta = json.loads(meta_raw)
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        meta = {}
+    if isinstance(meta, dict) and meta.get("archived"):
+        raise ValueError(f"refusing to ingest archived repository: {full_name}")
     url = f"https://raw.githubusercontent.com/{full_name}/HEAD/README.md"
-    fetch = fetcher or (lambda u: urllib.request.urlopen(u, timeout=20).read())
-    text = fetch(url)
-    if isinstance(text, bytes):
-        text = text.decode("utf-8", errors="ignore")
+    text = _fetch_capped(url, fetcher).decode("utf-8", errors="ignore")
     dest = Path(dest_dir).expanduser()
     dest.mkdir(parents=True, exist_ok=True)
     slug = re.sub(r"[^A-Za-z0-9]+", "-", full_name).strip("-").lower()

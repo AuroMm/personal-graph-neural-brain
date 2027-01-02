@@ -28,8 +28,10 @@ def _brain_parser(sub) -> None:
     actions = brain.add_subparsers(dest="action", required=True)
 
     def common(p):
-        p.add_argument("--source", action="append", required=True,
-                       help="notes/skills/memory directory or file; repeat for several")
+        p.add_argument("--source", action="append", default=[],
+                       help="notes/skills/memory directory or file; repeat for "
+                            "several (default: sources recorded by onboard "
+                            "in <state>/config.json)")
         p.add_argument("--state", default=".pgnr", help="state directory the user owns")
         return p
 
@@ -140,7 +142,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "learn":
         from .github_learning import ingest_repo_note, plan_learning, search_github
         if args.learn_action == "plan":
-            profile = {"maturity": {"score": 0}, "interactions": 0}
+            profile = {"maturity": {"score": 0}, "interactions_learned_from": 0}
             if args.source:
                 profile = PersonalBrain(args.source, args.state).profile()
             print(json.dumps(plan_learning(profile, rounds=args.rounds),
@@ -169,6 +171,22 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     if args.command == "onboard":
         sources = args.source
+        if sources and not args.yes:
+            # Explicit --source is not consent by itself: require --yes or
+            # an existing consent record covering these sources.
+            consent_sources = []
+            state_file = Path(args.state).expanduser() / "brain_state.json"
+            if state_file.exists():
+                try:
+                    consent = json.loads(state_file.read_text(encoding="utf-8")).get("consent") or {}
+                    consent_sources = consent.get("sources", [])
+                except (json.JSONDecodeError, OSError):
+                    consent_sources = []
+            wanted = {str(Path(s).expanduser()) for s in sources}
+            if not wanted.issubset(set(consent_sources)):
+                print("Consent required — nothing ingested. Re-run with --yes "
+                      "to confirm ingestion of: " + ", ".join(sources))
+                return 2
         if not sources:
             found = discover(args.root or None)
             print(json.dumps(found, ensure_ascii=False, indent=1))
@@ -190,7 +208,19 @@ def main(argv: list[str] | None = None) -> int:
         print("smoke hits:", [h["doc_id"] for h in report["smoke_hits"]])
         return 0
     if args.command == "brain":
-        brain = PersonalBrain(args.source, args.state)
+        sources = args.source
+        if not sources:  # default: what onboard recorded
+            config_file = Path(args.state).expanduser() / "config.json"
+            if config_file.exists():
+                try:
+                    sources = json.loads(config_file.read_text(encoding="utf-8")).get("sources", [])
+                except (json.JSONDecodeError, OSError):
+                    sources = []
+            if not sources:
+                print("No --source given and no onboard config at "
+                      f"{config_file}; run `pgnr onboard --yes` first or pass --source.")
+                return 2
+        brain = PersonalBrain(sources, args.state)
         if args.action == "context":
             print(brain.context_pack(args.task, top_k=args.top_k,
                                      token_budget=args.token_budget))

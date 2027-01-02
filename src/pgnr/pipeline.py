@@ -77,7 +77,7 @@ def tokenise(text: str) -> list[str]:
     same phrase appears in queries and documents.
     """
     tokens: list[str] = []
-    for match in re.finditer(r"[a-zA-Z][a-zA-Z0-9_\-]{1,}|[\u4e00-\u9fff]+", text.lower()):
+    for match in re.finditer(r"[a-zA-Z][a-zA-Z0-9_\-]{1,}|[0-9]+(?:\.[0-9]+)?|[\u4e00-\u9fff]+", text.lower()):
         word = match.group()
         if word[0] >= "\u4e00":
             if len(word) == 1:
@@ -91,10 +91,25 @@ def tokenise(text: str) -> list[str]:
 
 
 def rank_normalise(scores: np.ndarray) -> np.ndarray:
-    """Map each row of scores to (0, 1] by rank; best score -> ~1."""
+    """Map each row of positive scores to (0, 1] by rank; best -> ~1.
+
+    Tied scores share a rank (no arbitrary index ordering), and
+    non-positive scores stay exactly zero — a document with no signal
+    must not receive a near-1 rank feature.
+    """
     scores = np.asarray(scores, dtype=np.float64)
-    order = np.argsort(np.argsort(-scores, axis=1), axis=1)
-    return (1.0 - order / scores.shape[1]).astype(np.float32)
+    if scores.ndim == 1:
+        scores = scores[None, :]
+    out = np.zeros_like(scores)
+    n = scores.shape[1]
+    for i, row in enumerate(scores):
+        positive = row > 0
+        if not positive.any():
+            continue
+        # Rank of each value = number of strictly greater values.
+        greater = (row[None, :] > row[:, None]).sum(axis=1)
+        out[i, positive] = 1.0 - greater[positive] / n
+    return out.astype(np.float32)
 
 
 def retrieval_metrics(scores: np.ndarray, queries: np.ndarray, relevance: np.ndarray) -> dict:
@@ -166,7 +181,7 @@ class GraphRetriever:
 
         # --- text embeddings: word TF-IDF + char TF-IDF -> SVD -------------
         self.word_vec = TfidfVectorizer(
-            max_features=40_000, ngram_range=(1, 2), tokenizer=tokenise, token_pattern=None,
+            max_features=40_000, ngram_range=(1, 1), tokenizer=tokenise, token_pattern=None,
             sublinear_tf=True, min_df=2 if nd >= 8 else 1)
         self.char_vec = TfidfVectorizer(
             max_features=20_000, analyzer="char_wb", ngram_range=(2, 4),
@@ -209,9 +224,16 @@ class GraphRetriever:
                      "was", "were", "has", "have", "not", "but", "all", "can",
                      "will", "one", "two", "per", "via", "its", "it", "in",
                      "on", "of", "to", "a", "an", "is", "be", "or", "as", "at"}
+        zh_stopwords = {"的是", "是了", "了的", "我们", "你们", "他们", "这个",
+                        "那个", "一个", "没有", "可以", "就是", "也是", "都在",
+                        "进行", "通过", "以及", "或者", "如果", "因为", "所以",
+                        "但是", "然后", "这样", "那样", "什么", "怎么", "为什么",
+                        "的", "了", "是", "在", "和", "与", "也", "都", "就"}
         candidates = [j for j in range(len(vocab))
                       if 2 <= df[j] <= df_cap and len(vocab[j]) >= 2
-                      and vocab[j] not in stopwords and " " not in vocab[j]]
+                      and vocab[j] not in stopwords and vocab[j] not in zh_stopwords
+                      and " " not in vocab[j]
+                      and not vocab[j].replace(".", "").isdigit()]
         candidates.sort(key=lambda j: -df[j] * idf[j])
         tools = [t for t in cfg.tools if len(t) >= 4]
         categories = sorted(set(self.labels))
@@ -287,6 +309,11 @@ class GraphRetriever:
                     for j in np.argsort(-sim[offset])[:3]:
                         if sim[offset, j] > 0.5:
                             similar_pairs.add((min(i, int(j)), max(i, int(j))))
+            # Held-out fact pairs must not re-enter the graph disguised as
+            # similarity edges — that would leak the judged links.
+            held_out = ({(min(a, b), max(a, b)) for a, b in relevance_pairs}
+                        - {(min(a, b), max(a, b)) for a, b in graph_pairs})
+            similar_pairs -= held_out
             for a, b in sorted(similar_pairs):
                 add("doc-doc-similar", a, b)
             self._similar_pairs = len(similar_pairs)
@@ -363,11 +390,13 @@ class GraphRetriever:
                 chunk_max[:, di] = chunk_cos[:, mask].max(axis=1)
         if ne:
             doc_ent = normalize((x_word[:nd][:, entity_idx] > 0).astype(np.float32))
+            self._doc_ent_norm = doc_ent
             query_ent = normalize((self.word_vec.transform(queries)[:, entity_idx] > 0).astype(np.float32))
             entity = np.asarray((query_ent @ doc_ent.T).todense(), dtype=np.float32)
             weighted = normalize(((x_word[:nd][:, entity_idx] > 0).astype(np.float32)).multiply(idf[entity_idx]).tocsr())
             common = np.asarray((weighted @ weighted.T).todense(), dtype=np.float32)
         else:
+            self._doc_ent_norm = None
             entity = np.zeros((nd, nd), dtype=np.float32)
             common = np.zeros((nd, nd), dtype=np.float32)
         self.common_entity = common
@@ -508,6 +537,8 @@ class GraphRetriever:
         degree[degree == 0] = 1.0
         normalised = (diags(1.0 / degree) @ adj).tocsr()
         self._adjacency_cache[key] = normalised
+        while len(self._adjacency_cache) > 8:  # bounded: evict oldest
+            self._adjacency_cache.pop(next(iter(self._adjacency_cache)))
         return normalised
 
     def _ppr(self, adj: csr_matrix, seed_scores: np.ndarray, topk: int,
@@ -618,15 +649,20 @@ class GraphRetriever:
         keys = list(features)
         weights = {k: float(initial.get(k, 0.3)) for k in keys}
 
-        folds = [queries[i::4] for i in range(4) if len(queries[i::4])]
+        # Only validation rows are ever combined/scored during weight
+        # search — never the full nd x nd matrix per candidate.
+        sub = {k: features[k][queries] for k in keys}
+        sub_relevance = self.relevance[queries]
+        positions = np.arange(len(queries))
+        folds = [positions[i::4] for i in range(4) if len(positions[i::4])]
 
         def objective(w: dict[str, float]) -> float:
-            combined = sum(w[k] * features[k] for k in keys)
-            # 4-fold cross-validated objective, as in the original private
-            # run: a weight must help across folds, not on one lucky subset.
+            combined = sum(w[k] * sub[k] for k in keys)
+            # 4-fold objective: a weight must help across folds, not on
+            # one lucky subset.
             fold_scores = []
             for fold in folds:
-                m = retrieval_metrics(combined, fold, self.relevance)
+                m = retrieval_metrics(combined, fold, sub_relevance)
                 fold_scores.append(m["Hit5"] + 0.3 * m["MRR"])
             # Tiny L1-style penalty: on a metric plateau, prefer the simpler
             # weight vector instead of whichever extreme weight came first.
@@ -698,22 +734,39 @@ class GraphRetriever:
         return "global", spec
 
     def search(self, *, log=print) -> dict:
-        """Run the configuration search; return model + report dictionaries."""
+        """Run the configuration search; return model + report dictionaries.
+
+        Model selection looks at validation queries only.  Test metrics
+        (and test baselines) are computed exactly once, after the winning
+        configuration is frozen — never logged or peeked at mid-search.
+        ``rounds <= 0`` skips search and returns default weights.
+        """
         cfg = self.config
         if len(self.validation_queries) == 0:
             raise ValueError(
                 "no fact edges found: documents must explicitly reference each "
                 "other by file stem for held-out evaluation (see README)")
-        baselines = {
-            name: retrieval_metrics(self.base_scores[name], self.test_queries, self.relevance)
-            for name in ("vector", "bm25", "chunk_max", "common_entity")
-        }
         rng = random.Random(cfg.seed)
         centre: dict | None = None
         centre_weights: dict[str, float] = {}
         best: dict | None = None
         history: list[dict] = []
         started = time.time()
+
+        if cfg.rounds <= 0:
+            spec = {"preset": 2, "ppr_alpha": 0.15, "topk": 70,
+                    "seed_src": "fusedx", "appnp_alpha": 0.5, "hops": 2}
+            features, mean_cos = self.build_features(
+                self.base_scores, self.query_emb, spec, mask_self=True)
+            weights = {k: (1.0 if k in ("bm25", "chunk_max", "common_entity")
+                           else 0.3) for k in features}
+            combined = self._combine(features, weights)
+            val = retrieval_metrics(combined, self.validation_queries, self.relevance)
+            best = {"round": 0, "mode": "default", "spec": spec,
+                    "weights": weights, "validation": val,
+                    "mean_cos_doc": mean_cos, "elapsed_s": 0.0,
+                    "validation_score": val["Hit5"] + 0.3 * val["MRR"]}
+            log("rounds=0: using default weights (no search)")
 
         for round_no in range(1, cfg.rounds + 1):
             mode, spec = self._sample_spec(rng, centre)
@@ -732,18 +785,27 @@ class GraphRetriever:
             history.append(record)
             score = val["Hit5"] + 0.3 * val["MRR"]
             if best is None or score > best["validation_score"]:
-                test = retrieval_metrics(combined, self.test_queries, self.relevance)
-                category = retrieval_metrics(combined, self.category_queries, self.category_relevance)
-                best = {**record, "validation_score": score, "test": test, "category": category}
+                best = {**record, "validation_score": score}
                 centre, centre_weights = spec, weights
             log(f"round {round_no:>3} {mode:<8} validation Hit@5={val['Hit5']:.4f} "
-                f"MRR={val['MRR']:.4f} best_test_Hit@5={best['test']['Hit5']:.4f}")
+                f"MRR={val['MRR']:.4f} best_validation_Hit@5={best['validation']['Hit5']:.4f}")
             # Early stopping looks at validation only.  Peeking at the test
             # split to decide when to stop would leak it into model selection.
             if cfg.target_hit5 is not None and best["validation"]["Hit5"] >= cfg.target_hit5 and round_no >= 10:
                 log(f"target reached: validation Hit@5={best['validation']['Hit5']:.4f}")
                 break
 
+        # Frozen winner: test metrics computed once, here at the end.
+        features, _ = self.build_features(
+            self.base_scores, self.query_emb, best["spec"], mask_self=True)
+        combined = self._combine(features, best["weights"])
+        test = retrieval_metrics(combined, self.test_queries, self.relevance)
+        category = retrieval_metrics(combined, self.category_queries,
+                                     self.category_relevance)
+        baselines = {
+            name: retrieval_metrics(self.base_scores[name], self.test_queries, self.relevance)
+            for name in ("vector", "bm25", "chunk_max", "common_entity")
+        }
         model = {
             "format": "pgnr-model/v1",
             "protocol": cfg.protocol,
@@ -751,8 +813,8 @@ class GraphRetriever:
             "weights": best["weights"],
             "graph_stats": self.graph_stats,
             "validation": best["validation"],
-            "test": best["test"],
-            "category": best["category"],
+            "test": test,
+            "category": category,
             "baselines_test": baselines,
             "rounds_run": len(history),
             "seed": cfg.seed,
@@ -771,14 +833,15 @@ class GraphRetriever:
         vector = (query_emb @ self.doc_emb.T).astype(np.float32)
         chunk_cos = query_emb @ self.chunk_emb.T
         chunk_max = np.full((1, self.nd), -1.0, dtype=np.float32)
-        for di in range(self.nd):
-            mask = self.chunk_doc == di
-            if mask.any():
-                chunk_max[0, di] = chunk_cos[0, mask].max()
+        if len(self.chunk_doc):
+            np.maximum.at(chunk_max[0], self.chunk_doc, chunk_cos[0])
         if len(self.entity_idx):
-            doc_ent = normalize(
-                (self.word_vec.transform([d.text for d in self.documents])[:, self.entity_idx] > 0)
-                .astype(np.float32))
+            doc_ent = getattr(self, "_doc_ent_norm", None)
+            if doc_ent is None:  # retriever unpickled from an older cache
+                doc_ent = normalize(
+                    (self.word_vec.transform([d.text for d in self.documents])[:, self.entity_idx] > 0)
+                    .astype(np.float32))
+                self._doc_ent_norm = doc_ent
             query_ent = normalize(
                 (self.word_vec.transform([text])[:, self.entity_idx] > 0).astype(np.float32))
             entity = np.asarray((query_ent @ doc_ent.T).todense(), dtype=np.float32)
