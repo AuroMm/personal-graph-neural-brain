@@ -65,9 +65,7 @@ pgnr learn plan                 # 条件触发：去 GitHub 学 AI Agent
 
 ![训练闭环](assets/training-loop.png)
 
-![相关性沿关系传播](assets/graph-propagation.png)
-
-![留出集实测](assets/metrics.png)
+![训练后效果](assets/metrics.png)
 
 ## 诚实说明
 
