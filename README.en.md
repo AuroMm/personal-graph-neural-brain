@@ -4,7 +4,7 @@
 
 [中文版](README.md)
 
-![Personal Graph Neural Brain](assets/cover.png)
+![Personal Graph Neural Brain](assets/banner.svg)
 
 ![demo](assets/demo.gif)
 
@@ -396,7 +396,24 @@ separate synthetic-demo protocol reports Hit@5 0.759, Hit@10 0.862
 (protocol in `docs/ORIGIN_AND_RESULTS.md`; small corpus, has variance,
 not passed off as a generalisation score).
 
-<!--ABLATION-->
+**GNN ablation (synthetic 72 docs, held-out, 5 seeds, rounds=5, epochs≤100, mean±std, 95% CI in parentheses)**
+
+| 系统 | Hit@5 | Hit@10 | MRR |
+|---|---|---|---|
+| No GNN | 0.8108±0.0380 (±0.0333) | 0.8924±0.0424 | 0.5874±0.0546 |
+| **GNN+fallback (core)** | **0.8379±0.0491 (±0.0430)** | **0.9122±0.0298** | 0.5823±0.0599 |
+| Pure GNN | 0.6018±0.0610 | 0.7439±0.0525 | 0.4288±0.0449 |
+| PPR-only | 0.5145±0.1028 | 0.6225±0.1099 | 0.3303±0.0698 |
+| MLP no message passing | 0.8515±0.0958 | 0.9460±0.0506 | 0.5657±0.0798 |
+| Frozen random GNN | 0.8310±0.0238 | 0.8789±0.0496 | 0.5899±0.0552 |
+| GNN no anchor | 0.8239±0.0883 | 0.8919±0.0598 | 0.5683±0.0636 |
+| GNN no doc_emb | 0.8444±0.0391 | 0.9124±0.0505 | 0.5945±0.0561 |
+
+诚实读数：GNN+兜底 Hit@5 高于No GNN（+2.7 点，CI 重叠，小语料噪声内）；
+Pure GNN 明显弱于混合（查询投影是瓶颈）；MLP/冻结随机对照不弱于训练版，
+说明小语料上消息传递增量尚未被证伪式证明——大语料复核进行中，数字不挑。
+复现：`python scripts/gnn_ablation.py --rounds 5 --epochs 100`。
+
 
 **Task-level evaluation (context coverage, synthetic tasks)**
 
