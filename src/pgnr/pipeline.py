@@ -56,7 +56,8 @@ from sklearn.decomposition import TruncatedSVD
 from sklearn.feature_extraction.text import TfidfVectorizer
 from sklearn.preprocessing import normalize
 
-from .corpus import Document, chunk_document
+from .corpus import (Document, chunk_document, extract_zh_orgs,
+                     extract_zh_persons)
 from .gnn import GNNConfig, RelationGNN
 
 RELATION_ORDER = [
@@ -73,6 +74,48 @@ RELATION_PRESETS: list[list[float] | None] = [
 ]
 WEIGHT_GRID = [-0.8, -0.5, -0.2, 0, 0.1, 0.2, 0.3, 0.5, 0.7, 1.0, 1.5, 2.0, 2.5, 3.5, 5.0, 7.0, 10.0]
 SEED_SOURCES = ["gnn", "bm25x", "fusedx", "qexp", "bm25", "fused", "chunk_max"]
+
+
+def semantic_backend_status() -> dict[str, Any]:
+    """Probe optional semantic backends WITHOUT loading any model.
+
+    Reports import availability and version only; a model still has to
+    be downloaded/cached before ``embedding_backend=
+    "sentence-transformers"`` or the cross-encoder layer can run.
+    """
+    import importlib.util
+    status: dict[str, Any] = {"sentence_transformers": None,
+                              "cross_encoder": False}
+    if importlib.util.find_spec("sentence_transformers") is not None:
+        try:
+            import sentence_transformers
+            status["sentence_transformers"] = getattr(
+                sentence_transformers, "__version__", "unknown")
+            status["cross_encoder"] = hasattr(
+                sentence_transformers, "CrossEncoder")
+        except Exception as exc:  # broken install: report, don't crash
+            status["error"] = f"{type(exc).__name__}: {exc}"
+    return status
+
+
+def _load_sentence_transformer(model_name: str) -> Any:
+    try:
+        from sentence_transformers import SentenceTransformer
+    except ImportError as exc:
+        raise ImportError(
+            "embedding_backend='sentence-transformers' needs "
+            "pip install sentence-transformers") from exc
+    return SentenceTransformer(model_name)
+
+
+def _load_cross_encoder(model_name: str) -> Any:
+    try:
+        from sentence_transformers import CrossEncoder
+    except ImportError as exc:
+        raise ImportError(
+            "cross_encoder_enabled needs "
+            "pip install sentence-transformers") from exc
+    return CrossEncoder(model_name)
 
 
 def tokenise(text: str) -> list[str]:
@@ -292,6 +335,27 @@ class SearchConfig:
     # (0 = off).  Passed through to GNNConfig.
     gnn_compute_dtype: str = "auto"
     gnn_max_neighbors_per_node: int = 0
+    # Caller dictionaries for Chinese person/organisation extraction
+    # (exact mentions need no context anchor; see corpus.extract_zh_*).
+    known_persons: list[str] = field(default_factory=list)
+    known_orgs: list[str] = field(default_factory=list)
+    # Fact-edge density: below fact_min_avg_degree average fact degree
+    # the corpus is "sparse" and (with sparse_fact_fallback) inferred
+    # similar edges are widened so propagation still travels; the
+    # degradation is recorded in graph_stats, never silent.
+    fact_min_avg_degree: float = 1.0
+    sparse_fact_fallback: bool = True
+    # Entity/person co-occurrence edges (inferred, doc-doc-similar
+    # relation, never judged as fact edges): per-document cap.
+    cooccurrence_top_k: int = 5
+    embedding_batch_size: int = 32
+    # Optional cross-encoder rerank layer over the top candidates of
+    # query().  Off by default; enabling it lazy-loads
+    # sentence-transformers' CrossEncoder (or uses an injected scorer).
+    cross_encoder_enabled: bool = False
+    cross_encoder_model: str = "cross-encoder/ms-marco-MiniLM-L-6-v2"
+    cross_encoder_top_n: int = 20
+    cross_encoder_weight: float = 0.5
 
 
 class GraphRetriever:
@@ -301,14 +365,27 @@ class GraphRetriever:
                  config: SearchConfig | None = None,
                  cache_dir: str | Path | None = None,
                  gnn_params: dict[str, np.ndarray] | None = None,
-                 train_gnn: bool = True) -> None:
+                 train_gnn: bool = True,
+                 embedder: Callable[[list[str]], Any] | None = None,
+                 cross_encoder_scorer: Any = None) -> None:
         """``gnn_params`` loads saved RelationGNN weights instead of
         training; ``train_gnn=False`` builds the encoder untrained
-        (inference path: never silently retrain at query time)."""
+        (inference path: never silently retrain at query time).
+
+        ``embedder`` injects a semantic embedding callable
+        (texts -> 2-D array) instead of TF-IDF/SVD or a downloaded
+        sentence-transformers model; ``cross_encoder_scorer`` injects
+        the rerank scorer (list of (query, text) pairs -> scores, or
+        an object with ``predict``).  Both exist so the optional
+        layers are testable without model downloads."""
         self.documents = documents
         self.config = config or SearchConfig()
         self._pretrained_gnn_params = gnn_params
         self._train_gnn = train_gnn
+        self._injected_embedder = embedder
+        self._cross_encoder_scorer = cross_encoder_scorer
+        self._cross_encoder_model_obj = None
+        self.embedding_info: dict[str, Any] = {"backend": "tfidf"}
         self._appnp_cache: dict[tuple[int, float, int],
                                 tuple[csr_matrix, np.ndarray, float]] = {}
         self.cache_dir = Path(cache_dir) if cache_dir else None
@@ -368,20 +445,29 @@ class GraphRetriever:
         dim = max(1, min(cfg.embedding_dim, max_comp)) if max_comp >= 1 else 2
         self.svd = (TruncatedSVD(n_components=dim, random_state=7)
                     if max_comp >= 1 else None)
-        if cfg.embedding_backend == "sentence-transformers":
+        if self._injected_embedder is not None or \
+                cfg.embedding_backend == "sentence-transformers":
             # Optional semantic embeddings; same held-out protocol judges
             # them.  Lazy import: the default install stays dependency-light.
-            try:
-                from sentence_transformers import SentenceTransformer
-            except ImportError as exc:
-                raise ImportError(
-                    "embedding_backend='sentence-transformers' needs "
-                    "pip install sentence-transformers") from exc
-            self._st_model = SentenceTransformer(cfg.embedding_model)
-            z = normalize(self._st_model.encode(
-                texts + chunks, show_progress_bar=False)).astype(np.float32)
+            if self._injected_embedder is not None:
+                self._st_model = None
+                self._embedder = self._injected_embedder
+                self.embedding_info = {"backend": "injected"}
+            else:
+                self._st_model = _load_sentence_transformer(
+                    cfg.embedding_model)
+                model = self._st_model
+                self._embedder = lambda ts: model.encode(
+                    ts, batch_size=cfg.embedding_batch_size,
+                    show_progress_bar=False, normalize_embeddings=True)
+                self.embedding_info = {
+                    "backend": "sentence-transformers",
+                    "model": cfg.embedding_model}
+            z = self._semantic_embed(texts + chunks)
             dim = z.shape[1]
+            self.embedding_info["dim"] = int(dim)
         else:
+            self._embedder = None
             self._st_model = None
             if self.svd is None:
                 # Too few features/rows for SVD: zero embeddings keep the
@@ -427,12 +513,22 @@ class GraphRetriever:
         categories = sorted(set(self.labels))
         # Person nodes count against max_nodes too: extract them before
         # the entity budget is computed, not appended past the cap.
-        person_docs = self._extract_persons(texts)
+        person_docs = self._extract_persons(
+            texts, known_persons=tuple(cfg.known_persons))
+        self._person_docs = person_docs
         persons = [n for n, _ in sorted(person_docs.items(),
                                         key=lambda kv: -len(kv[1]))
                    if len(person_docs[n]) >= 2][:200]
+        # Organisation nodes join the entity layer (below); they count
+        # against max_nodes exactly like persons do.
+        org_docs = self._extract_orgs(
+            texts, known_orgs=tuple(cfg.known_orgs))
+        self._org_docs = org_docs
+        orgs = [n for n, _ in sorted(org_docs.items(),
+                                     key=lambda kv: -len(kv[1]))
+                if len(org_docs[n]) >= 2][:200]
         budget = max(0, cfg.max_nodes - nd - nc - len(tools)
-                     - len(categories) - len(persons))
+                     - len(categories) - len(persons) - len(orgs))
         entity_idx = np.array(candidates[:budget], dtype=int)
         self.entity_idx = entity_idx
         raw_names = [str(vocab[j]) for j in entity_idx]
@@ -450,23 +546,54 @@ class GraphRetriever:
                 canon_to_idx[canon] = idx
                 canonical_names.append(canon)
             fold_map.append(idx)
-        self.entity_names = canonical_names
-        ne = len(canonical_names)
+        # Organisation names become extra entity nodes after the
+        # vocabulary entities (deduplicated case-insensitively); their
+        # incidence is substring-based, not TF-IDF based.
+        seen_names = {n.lower() for n in canonical_names}
+        orgs = [o for o in orgs if o.lower() not in seen_names]
+        self.org_names = orgs
+        self._entity_vocab_count = len(canonical_names)
+        self.entity_names = canonical_names + orgs
+        ne = len(self.entity_names)
         if len(entity_idx):
             from scipy.sparse import csr_matrix as _csr
             fold = _csr((np.ones(len(fold_map)),
                          (np.arange(len(fold_map)), fold_map)),
-                        shape=(len(fold_map), ne))
+                        shape=(len(fold_map), len(canonical_names)))
             merged = ((x_word[:nd][:, entity_idx] > 0).astype(np.float32)
                       @ fold)
             self._entity_fold = fold
-            self.doc_entity = (merged > 0).astype(np.float32).tocsr()
-            self._x_ent_merged = (((x_word[:, entity_idx] > 0)
-                                   .astype(np.float32) @ fold) > 0)
+            doc_ent = (merged > 0).astype(np.float32).tocsr()
+            x_ent_merged = (((x_word[:, entity_idx] > 0)
+                             .astype(np.float32) @ fold) > 0)
         else:
             self._entity_fold = None
-            self.doc_entity = csr_matrix((nd, 0), dtype=np.float32)
-            self._x_ent_merged = None
+            doc_ent = csr_matrix((nd, 0), dtype=np.float32)
+            x_ent_merged = csr_matrix((nd + nc, 0), dtype=bool)
+        if orgs:
+            rows, cols = [], []
+            for oi, name in enumerate(orgs):
+                for di in org_docs[name]:
+                    rows.append(di); cols.append(oi)
+            org_doc = csr_matrix(
+                (np.ones(len(rows), dtype=np.float32), (rows, cols)),
+                shape=(nd, len(orgs)))
+            # Chunk-level incidence: chunk text contains the org name.
+            crows, ccols = [], []
+            lowered_chunks = [c.lower() for c in chunks]
+            for oi, name in enumerate(orgs):
+                needle = name.lower()
+                for ci, chunk in enumerate(lowered_chunks):
+                    if needle in chunk:
+                        crows.append(nd + ci); ccols.append(oi)
+            org_all = csr_matrix(
+                (np.ones(len(rows) + len(crows), dtype=bool),
+                 (rows + crows, cols + ccols)),
+                shape=(nd + nc, len(orgs)))
+            doc_ent = hstack([doc_ent, org_doc]).tocsr()
+            x_ent_merged = hstack([x_ent_merged, org_all]).tocsr()
+        self.doc_entity = doc_ent
+        self._x_ent_merged = x_ent_merged if ne else None
 
         # --- heterogeneous graph -------------------------------------------
         n_nodes = nd + nc + ne + len(tools) + len(categories)
@@ -508,7 +635,13 @@ class GraphRetriever:
             add("doc-category", i, off_k + cat_index[label])
 
         # --- fact edges: explicit references between documents -------------
-        self.fact_pairs = self._fact_pairs()
+        self.fact_pairs, self.fact_provenance = \
+            self._fact_pairs_detailed()
+        channel_counts: Counter = Counter()
+        for channels in self.fact_provenance.values():
+            channel_counts.update(channels)
+        self.fact_channel_counts = dict(channel_counts)
+        self.fact_density = self.fact_edge_density(self.fact_pairs)
         rng = random.Random(cfg.seed)
         shuffled = list(self.fact_pairs)
         rng.shuffle(shuffled)
@@ -527,13 +660,31 @@ class GraphRetriever:
         # Inferred similarity edges: separate relation, capped weight in the
         # presets, so text similarity can help propagation travel without
         # ever masquerading as an explicit cross-reference (fact edge).
+        # Density degradation: a sparse/empty fact graph cannot carry
+        # propagation, so inferred edges widen (recorded in stats).
+        degraded = None
+        similar_top_k, similar_threshold = (cfg.similar_top_k,
+                                            cfg.similar_threshold)
+        if cfg.sparse_fact_fallback and \
+                self.fact_density["status"] != "ok":
+            similar_top_k = max(similar_top_k, 5)
+            similar_threshold = min(similar_threshold, 0.35)
+            degraded = {"reason": f"fact graph {self.fact_density['status']}",
+                        "similar_top_k": similar_top_k,
+                        "similar_threshold": similar_threshold}
+        self.fact_degraded = degraded
         if nd > 2:
             # Blocked exact top-k: never materialise the nd x nd
             # matrix, so large corpora stay within memory.
             similar_pairs = similar_pairs_topk(
-                self.doc_emb, top_k=cfg.similar_top_k,
-                threshold=cfg.similar_threshold,
+                self.doc_emb, top_k=similar_top_k,
+                threshold=similar_threshold,
                 block_size=cfg.similar_block_size)
+            # Entity/person co-occurrence pairs join the inferred
+            # relation (never judged as fact edges).
+            cooccurrence = set(self._entity_cooccurrence_pairs())
+            self._cooccurrence_pairs = len(cooccurrence)
+            similar_pairs |= cooccurrence
             # Held-out fact pairs must not re-enter the graph disguised as
             # similarity edges — that would leak the judged links.
             held_out = ({(min(a, b), max(a, b)) for a, b in relevance_pairs}
@@ -544,6 +695,7 @@ class GraphRetriever:
             self._similar_pairs = len(similar_pairs)
         else:
             self._similar_pairs = 0
+            self._cooccurrence_pairs = 0
 
         # --- temporal edges: same-day documents -------------------------
         by_day: dict[int, list[int]] = {}
@@ -599,6 +751,12 @@ class GraphRetriever:
             "fact_pairs_in_graph": len(graph_pairs),
             "fact_pairs_held_out": len(relevance_pairs) if cfg.protocol != "transductive" else 0,
             "similar_pairs_inferred": getattr(self, "_similar_pairs", 0),
+            "cooccurrence_pairs": getattr(self, "_cooccurrence_pairs", 0),
+            "fact_channels": getattr(self, "fact_channel_counts", {}),
+            "fact_density": getattr(self, "fact_density", {}),
+            "fact_degraded": getattr(self, "fact_degraded", None),
+            "orgs": len(getattr(self, "org_names", [])),
+            "embedding": dict(getattr(self, "embedding_info", {})),
             "token_cache": dict(self.cache_stats),
             "label_counts": dict(Counter(self.labels.tolist())),
         }
@@ -672,11 +830,7 @@ class GraphRetriever:
         if ne:
             doc_ent = normalize(self.doc_entity.astype(np.float32))
             self._doc_ent_norm = doc_ent
-            # Query entities fold through the same alias map.
-            q_raw = (self.word_vec.transform(queries)[:, entity_idx] > 0).astype(np.float32)
-            if self._entity_fold is not None:
-                q_raw = ((q_raw @ self._entity_fold) > 0).astype(np.float32)
-            query_ent = normalize(q_raw)
+            query_ent = normalize(self._query_entity_rows(queries))
             entity = np.asarray((query_ent @ doc_ent.T).todense(), dtype=np.float32)
             weighted = normalize(self.doc_entity.astype(np.float32))
             common = np.asarray((weighted @ weighted.T).todense(), dtype=np.float32)
@@ -1012,14 +1166,50 @@ class GraphRetriever:
                  if add_pairs is not None else 0)
         return {"added": added, "removed": removed}
 
+    def _query_entity_rows(self, texts: list[str]) -> csr_matrix:
+        """Query x entity incidence aligned with ``entity_names``.
+
+        Vocabulary entities fold through the alias-merge map exactly
+        as documents do; organisation entities (appended after the
+        vocabulary entities) match by substring, as they did at fit.
+        """
+        n_vocab = getattr(self, "_entity_vocab_count",
+                          len(self.entity_names))
+        if len(self.entity_idx) and self.word_vec is not None:
+            q_raw = (self.word_vec.transform(texts)[:, self.entity_idx]
+                     > 0).astype(np.float32)
+            fold = getattr(self, "_entity_fold", None)
+            if fold is not None:
+                q_raw = ((q_raw @ fold) > 0).astype(np.float32)
+        else:
+            q_raw = csr_matrix((len(texts), n_vocab), dtype=np.float32)
+        orgs = getattr(self, "org_names", [])
+        if not orgs:
+            return q_raw.tocsr()
+        rows, cols = [], []
+        for oi, name in enumerate(orgs):
+            needle = name.lower()
+            for ti, text in enumerate(texts):
+                if needle in text.lower():
+                    rows.append(ti); cols.append(oi)
+        org_q = csr_matrix(
+            (np.ones(len(rows), dtype=np.float32), (rows, cols)),
+            shape=(len(texts), len(orgs)))
+        return hstack([q_raw, org_q]).tocsr()
+
     @staticmethod
-    def _extract_persons(texts: list[str]) -> dict[str, list[int]]:
-        """@mentions + Capitalised Name pairs, minus title-case phrases.
+    def _extract_persons(
+            texts: list[str],
+            known_persons: tuple[str, ...] = ()) -> dict[str, list[int]]:
+        """@mentions + Capitalised Name pairs + Chinese person names.
 
         Two capitalised words are usually a heading ("Machine
         Learning"), not a person; a stoplist of common title words
-        keeps the worst offenders out of the graph.  Callers rank by
-        document frequency, not first appearance.
+        keeps the worst offenders out of the graph.  Chinese names use
+        the dictionary+anchored-rules extractor in corpus (surname +
+        given name next to a title/verb/role label, or a caller
+        dictionary entry).  Callers rank by document frequency, not
+        first appearance.
         """
         title_words = {"machine", "learning", "personal", "brain", "graph",
                        "neural", "network", "pull", "request", "open",
@@ -1034,61 +1224,305 @@ class GraphRetriever:
             for name in re.findall(r"\b([A-Z][a-z]+ [A-Z][a-z]+)\b", text):
                 if not any(w.lower() in title_words for w in name.split()):
                     names.add(name)
+            names |= extract_zh_persons(text, known_persons)
             for name in names:
                 person_docs.setdefault(name, []).append(i)
         return person_docs
 
-    def _fact_pairs(self) -> list[tuple[int, int]]:
-        """Explicit cross-references between documents.
+    @staticmethod
+    def _extract_orgs(
+            texts: list[str],
+            known_orgs: tuple[str, ...] = ()) -> dict[str, list[int]]:
+        """Organisation name -> documents mentioning it (corpus rules)."""
+        org_docs: dict[str, list[int]] = {}
+        for i, text in enumerate(texts):
+            for name in extract_zh_orgs(text, known_orgs):
+                org_docs.setdefault(name, []).append(i)
+        return org_docs
 
-        Recognised forms: ``[[wikilink]]`` / ``[[path/stem|alias]]``,
-        Markdown links and bare ``stem.md`` mentions (any stem length,
-        CJK included), CJK stems mentioned verbatim, and bare mentions
-        of distinctive (>=5 char, non-generic) Latin stems.  Short or
-        generic Latin stems (``plan``, ``notes``) only count through an
-        explicit link form, never as ordinary words in prose.
+    # Fact-edge channels that count as explicit references and are
+    # therefore judged under the held-out protocol.  Entity/person
+    # co-occurrence is deliberately NOT here: it is inferred from the
+    # same text the retriever scores, so judging on it would leak;
+    # those pairs enter the graph as doc-doc-similar edges instead
+    # (see _entity_cooccurrence_pairs).
+    FACT_CHANNELS = ("wikilink", "markdown_link", "file_mention",
+                     "stem_mention", "title_mention", "alias_mention",
+                     "citation")
+
+    def _fact_pairs_detailed(
+            self) -> tuple[list[tuple[int, int]],
+                           dict[tuple[int, int], set[str]]]:
+        """Explicit cross-references, with per-pair channel provenance.
+
+        Channels: ``[[wikilink]]``, Markdown links, bare ``stem.md``
+        mentions, distinctive stem mentions, verbatim title mentions,
+        frontmatter-alias mentions, and citation phrasing
+        （见/参见/详见/参考/引自/出自/《…》/see/refer to/cf. + name).
+        Short or generic names (``plan``, ``notes``) only count
+        through an explicit link/citation form, never as prose words.
         """
         generic = {"readme", "index", "adoption", "result", "playbook",
                    "notes", "note", "model", "guide", "plan", "main",
                    "home", "misc", "temp", "test", "data", "info", "page",
                    "post", "blog", "news", "help", "about", "intro",
                    "overview", "summary", "report", "draft", "final",
-                   "general", "common", "shared", "other", "stuff"}
+                   "general", "common", "shared", "other", "stuff",
+                   "笔记", "记录", "总结", "计划", "报告", "资料", "文件",
+                   "内容", "项目", "工作", "学习", "生活", "问题", "方法"}
         stem_to_docs: dict[str, list[int]] = defaultdict(list)
+        # name (lowercased) -> (docs, channel) for title/alias mentions
+        name_to_docs: dict[str, tuple[list[int], str]] = {}
         for i, doc in enumerate(self.documents):
             if doc.stem:
                 stem_to_docs[doc.stem].append(i)
+            for channel, names in (("title_mention", [doc.title]),
+                                   ("alias_mention",
+                                    list(getattr(doc, "aliases", ())))):
+                for raw in names:
+                    name = raw.strip().lower()
+                    if name and name not in generic:
+                        entry = name_to_docs.setdefault(name, ([], channel))
+                        if i not in entry[0]:
+                            entry[0].append(i)
         cjk_stems = [st for st in stem_to_docs
                      if len(st) >= 2 and any("\u4e00" <= c <= "\u9fff"
                                              for c in st)]
-        pairs: set[tuple[int, int]] = set()
+        provenance: dict[tuple[int, int], set[str]] = defaultdict(set)
 
-        def link(i: int, stem: str) -> None:
+        def link(i: int, j: int, channel: str) -> None:
+            if i != j:
+                provenance[(min(i, j), max(i, j))].add(channel)
+
+        def link_stem(i: int, stem: str, channel: str) -> None:
             for j in stem_to_docs.get(stem, []):
-                if i != j:
-                    pairs.add((min(i, j), max(i, j)))
+                link(i, j, channel)
+
+        def distinctive(name: str) -> bool:
+            """Bare-mention bar: CJK >=3 chars, Latin >=5 or multiword."""
+            if any("\u4e00" <= c <= "\u9fff" for c in name):
+                return len(name) >= 3
+            return len(name) >= 5 or " " in name or "-" in name
+
+        citation_re = re.compile(
+            r"(?:参见|详见|参阅|参考|引自|出自|引用|见|see\s+also|see|"
+            r"refer\s+to|cf\.?|reference)\s*[:：]?\s*"
+            r"[《「『【\[]?\s*([^\n。；;，,、]{0,48})", re.I)
+        book_re = re.compile(r"《([^》]{2,60})》")
 
         for i, doc in enumerate(self.documents):
             text = doc.text
             lowered = text.lower()
             # Explicit link forms: any stem, including short/CJK.
             for ref in re.findall(r"\[\[([^\]|#]+)", text):
-                link(i, Path(ref.strip()).stem.lower())
+                link_stem(i, Path(ref.strip()).stem.lower(), "wikilink")
             for ref in re.findall(r"\]\(([^)\s]+)\)", text):
-                link(i, Path(ref).stem.lower())
+                link_stem(i, Path(ref).stem.lower(), "markdown_link")
             for ref in re.findall(
                     r"([a-zA-Z0-9_\-\u4e00-\u9fff]+)\.md\b", text):
-                link(i, ref.lower())
+                link_stem(i, ref.lower(), "file_mention")
             # Bare distinctive Latin stems as whole words.
             mentioned = set(re.findall(r"[a-z0-9][a-z0-9_\-]{4,}", lowered))
             for stem in mentioned & stem_to_docs.keys():
                 if stem not in generic:
-                    link(i, stem)
+                    link_stem(i, stem, "stem_mention")
             # CJK stems mentioned verbatim (no word boundaries in CJK).
             for stem in cjk_stems:
                 if stem in lowered:
-                    link(i, stem)
-        return sorted(pairs)
+                    link_stem(i, stem, "stem_mention")
+            # Title / alias mentions.  Prefilter by first bigram/token
+            # so large corpora do not pay names x documents substring
+            # scans over full text for names that cannot be present.
+            bigrams = {lowered[k:k + 2] for k in range(len(lowered) - 1)}
+            words = set(re.findall(r"[a-z0-9][a-z0-9_\-]*", lowered))
+            for name, (docs_j, channel) in name_to_docs.items():
+                if not distinctive(name):
+                    continue
+                head = name[:2]
+                if head not in bigrams and \
+                        name.split()[0].strip("-") not in words:
+                    continue
+                if name in lowered:
+                    for j in docs_j:
+                        link(i, j, channel)
+            # Citation phrasing: cue + a window naming the target by
+            # title, alias or stem.  The cue lowers the bar: even a
+            # short/generic name counts when explicitly cited.
+            windows = [m.group(1).lower()
+                       for m in citation_re.finditer(text)]
+            windows += [m.group(1).strip().lower()
+                        for m in book_re.finditer(text)]
+            for window in windows:
+                if not window:
+                    continue
+                for name, (docs_j, _channel) in name_to_docs.items():
+                    if len(name) >= 2 and name in window:
+                        for j in docs_j:
+                            link(i, j, "citation")
+                for stem in stem_to_docs:
+                    if len(stem) >= 2 and stem in window:
+                        link_stem(i, stem, "citation")
+        return sorted(provenance), dict(provenance)
+
+    def _fact_pairs(self) -> list[tuple[int, int]]:
+        """Explicit cross-reference pairs (see _fact_pairs_detailed)."""
+        pairs, _provenance = self._fact_pairs_detailed()
+        return pairs
+
+    def fact_edge_density(
+            self, pairs: list[tuple[int, int]] | None = None
+            ) -> dict[str, Any]:
+        """Density report for the fact-edge graph + degradation status.
+
+        ``status`` is ``empty`` (no fact edges: held-out judging is
+        impossible), ``sparse`` (average degree below the configured
+        floor: inferred edges are widened at fit time) or ``ok``.
+        """
+        pairs = self.fact_pairs if pairs is None else pairs
+        nd = self.nd
+        degree = np.zeros(nd, dtype=int)
+        for a, b in pairs:
+            degree[a] += 1
+            degree[b] += 1
+        avg_degree = float(degree.mean()) if nd else 0.0
+        possible = nd * (nd - 1) / 2
+        if not pairs:
+            status = "empty"
+        elif avg_degree < getattr(self.config, "fact_min_avg_degree", 1.0):
+            status = "sparse"
+        else:
+            status = "ok"
+        return {
+            "pairs": len(pairs),
+            "density": round(len(pairs) / possible, 6) if possible else 0.0,
+            "avg_degree": round(avg_degree, 4),
+            "isolated_docs": int((degree == 0).sum()),
+            "status": status,
+        }
+
+    def _entity_cooccurrence_pairs(
+            self) -> dict[tuple[int, int], float]:
+        """Inferred doc pairs sharing rare entities / persons / orgs.
+
+        Score: log1p(sum over shared rare entities of 1/log2(df+1))
+        plus 2 per shared person — the log keeps overlapping CJK
+        n-gram entities （公司/圳微/微科… from one org name) from
+        drowning the person signal.  Capped per document
+        (``cooccurrence_top_k``) so a popular entity cannot create a
+        clique.  These are graph edges (doc-doc-similar), never
+        judged fact edges.
+        """
+        nd = self.nd
+        entity_scores: dict[tuple[int, int], float] = defaultdict(float)
+        person_scores: dict[tuple[int, int], float] = defaultdict(float)
+        if nd < 2:
+            return {}
+        doc_ent = getattr(self, "doc_entity", None)
+        if doc_ent is not None and doc_ent.shape[1]:
+            df = np.asarray((doc_ent > 0).sum(axis=0)).ravel()
+            rare_cap = max(3, nd // 10)
+            rare = np.flatnonzero((df >= 2) & (df <= rare_cap))
+            if len(rare):
+                sub = (doc_ent[:, rare] > 0).astype(np.float32)
+                weights = 1.0 / np.log2(df[rare] + 1.0)
+                weighted = sub.multiply(weights).tocsr()
+                shared = (weighted @ sub.T).tocoo()
+                counts = (sub @ sub.T).tocoo()
+                count_map = {(int(a), int(b)): float(c)
+                             for a, b, c in zip(counts.row, counts.col,
+                                                counts.data) if a < b}
+                for a, b, value in zip(shared.row, shared.col,
+                                       shared.data):
+                    if a < b and count_map.get((int(a), int(b)), 0) >= 1:
+                        entity_scores[(int(a), int(b))] += float(value)
+        for _name, docs_j in getattr(self, "_person_docs", {}).items():
+            if 2 <= len(docs_j) <= max(3, nd // 10):
+                for x in range(len(docs_j)):
+                    for y in range(x + 1, len(docs_j)):
+                        a, b = sorted((docs_j[x], docs_j[y]))
+                        person_scores[(a, b)] += 2.0
+        scores = {}
+        for pair in set(entity_scores) | set(person_scores):
+            value = (math.log1p(entity_scores.get(pair, 0.0))
+                     + person_scores.get(pair, 0.0))
+            # Require real overlap: one shared entity alone is weak.
+            if value >= 0.8:
+                scores[pair] = value
+        cap = max(0, int(getattr(self.config, "cooccurrence_top_k", 5)))
+        if cap and scores:
+            per_doc: dict[int, list[tuple[float, tuple[int, int]]]] = \
+                defaultdict(list)
+            for pair, value in scores.items():
+                per_doc[pair[0]].append((value, pair))
+                per_doc[pair[1]].append((value, pair))
+            kept: set[tuple[int, int]] = set()
+            for entries in per_doc.values():
+                entries.sort(key=lambda item: (-item[0], item[1]))
+                kept.update(pair for _value, pair in entries[:cap])
+            scores = {pair: value for pair, value in scores.items()
+                      if pair in kept}
+        return dict(scores)
+
+    def suggest_fact_edges(self, top_k: int = 20) -> list[dict[str, Any]]:
+        """补边建议： candidate fact edges the owner may want to add.
+
+        Ranked by entity/person co-occurrence plus embedding
+        similarity, excluding pairs that are already fact edges
+        (held-out pairs included — they are known links, not
+        suggestions).  Each suggestion carries its reasons so a human
+        can confirm or reject it; nothing is added automatically.
+        """
+        top_k = max(0, int(top_k))
+        if top_k == 0 or self.nd < 2:
+            return []
+        existing = {(min(a, b), max(a, b)) for a, b in self.fact_pairs}
+        candidates: dict[tuple[int, int], dict[str, Any]] = {}
+
+        def entry(pair: tuple[int, int]) -> dict[str, Any]:
+            return candidates.setdefault(
+                pair, {"score": 0.0, "reasons": []})
+
+        for pair, value in self._entity_cooccurrence_pairs().items():
+            if pair in existing:
+                continue
+            item = entry(pair)
+            item["score"] += value
+            item["reasons"].append(
+                f"entity/person co-occurrence {value:.2f}")
+        for a, b in similar_pairs_topk(self.doc_emb, top_k=3,
+                                       threshold=0.3):
+            if (a, b) in existing:
+                continue
+            sim = float(self.doc_emb[a] @ self.doc_emb[b])
+            item = entry((a, b))
+            item["score"] += 2.0 * sim
+            item["reasons"].append(f"embedding similarity {sim:.2f}")
+        ranked = sorted(candidates.items(),
+                        key=lambda kv: (-kv[1]["score"], kv[0]))
+        out = []
+        for (a, b), item in ranked[:top_k]:
+            shared_entities: list[str] = []
+            if getattr(self, "doc_entity", None) is not None \
+                    and self.doc_entity.shape[1]:
+                both = (self.doc_entity[a].multiply(
+                    self.doc_entity[b])).tocoo()
+                shared_entities = [self.entity_names[int(j)]
+                                   for j in both.col][:8]
+            shared_persons = [name for name, docs_j in
+                              getattr(self, "_person_docs", {}).items()
+                              if a in docs_j and b in docs_j][:8]
+            out.append({
+                "a": a, "b": b,
+                "doc_a": self.documents[a].doc_id,
+                "doc_b": self.documents[b].doc_id,
+                "title_a": self.documents[a].title,
+                "title_b": self.documents[b].title,
+                "score": round(float(item["score"]), 4),
+                "reasons": item["reasons"],
+                "shared_entities": shared_entities,
+                "shared_persons": shared_persons,
+            })
+        return out
 
     # ------------------------------------------------------------------ BM25
     def _tokenise_cached(self, texts: list[str]) -> list[list[str]]:
@@ -1177,10 +1611,22 @@ class GraphRetriever:
             qvec[self._bm25_vocab[term]] = count
         return (self._bm25_matrix @ qvec).astype(np.float32)
 
+    def _semantic_embed(self, texts: list[str]) -> np.ndarray:
+        """Embed via the injected / sentence-transformers backend.
+
+        Output is shape-checked and L2-normalised here so a backend
+        that forgets normalisation cannot silently change cosine
+        semantics downstream."""
+        raw = np.asarray(self._embedder(list(texts)), dtype=np.float32)
+        if raw.ndim != 2 or raw.shape[0] != len(texts) or raw.shape[1] < 1:
+            raise ValueError(
+                f"embedder returned shape {raw.shape}, expected "
+                f"({len(texts)}, dim>=1)")
+        return normalize(raw).astype(np.float32)
+
     def _embed(self, texts: list[str]) -> np.ndarray:
-        if getattr(self, "_st_model", None) is not None:
-            return normalize(self._st_model.encode(
-                texts, show_progress_bar=False)).astype(np.float32)
+        if getattr(self, "_embedder", None) is not None:
+            return self._semantic_embed(texts)
         if getattr(self, "svd", None) is None:
             return np.zeros((len(texts), self.doc_emb.shape[1]),
                             dtype=np.float32)
@@ -1783,18 +2229,12 @@ class GraphRetriever:
         chunk_max = np.full((1, self.nd), -1.0, dtype=np.float32)
         if len(self.chunk_doc):
             np.maximum.at(chunk_max[0], self.chunk_doc, chunk_cos[0])
-        if len(self.entity_idx) and self.word_vec is not None:
+        if self.entity_names:
             doc_ent = getattr(self, "_doc_ent_norm", None)
             if doc_ent is None:  # retriever unpickled from an older cache
                 doc_ent = normalize(self.doc_entity.astype(np.float32))
                 self._doc_ent_norm = doc_ent
-            q_raw = (self.word_vec.transform([text])[:, self.entity_idx] > 0).astype(np.float32)
-            fold = getattr(self, "_entity_fold", None)
-            if fold is not None:
-                # Alias-merged entities: fold the query through the same
-                # map as the documents, or dimensions mismatch.
-                q_raw = ((q_raw @ fold) > 0).astype(np.float32)
-            query_ent = normalize(q_raw)
+            query_ent = normalize(self._query_entity_rows([text]))
             entity = np.asarray((query_ent @ doc_ent.T).todense(), dtype=np.float32)
         else:
             entity = np.zeros((1, self.nd), dtype=np.float32)
@@ -1810,25 +2250,96 @@ class GraphRetriever:
         scores = self._combine(features, model["weights"])[0]
         return scores, {k: v[0] for k, v in features.items()}
 
+    def _cross_encoder_scores(self, text: str,
+                              doc_indices: list[int]) -> np.ndarray:
+        """Score (query, document) pairs with the cross-encoder layer.
+
+        Uses the injected scorer when present, else lazy-loads the
+        configured sentence-transformers CrossEncoder (first use
+        only; the default install never imports it)."""
+        pairs = [(text, self.documents[i].text[:2000])
+                 for i in doc_indices]
+        scorer = self._cross_encoder_scorer
+        if scorer is None:
+            if self._cross_encoder_model_obj is None:
+                self._cross_encoder_model_obj = _load_cross_encoder(
+                    getattr(self.config, "cross_encoder_model",
+                    "cross-encoder/ms-marco-MiniLM-L-6-v2"))
+            scorer = self._cross_encoder_model_obj
+        predict = getattr(scorer, "predict", None)
+        raw = predict(pairs) if callable(predict) else scorer(pairs)
+        values = np.asarray(raw, dtype=np.float64).ravel()
+        if values.shape[0] != len(pairs):
+            raise ValueError(
+                f"cross-encoder returned {values.shape[0]} scores for "
+                f"{len(pairs)} pairs")
+        return values
+
+    def rerank_cross_encoder(
+            self, text: str, doc_indices: list[int],
+            base_scores: np.ndarray) -> list[tuple[int, float, float]]:
+        """Blend base scores with cross-encoder scores over candidates.
+
+        Both signals are rank-normalised before blending with
+        ``cross_encoder_weight`` so their scales cannot dominate each
+        other.  Returns (doc_index, blended, cross_encoder_raw)
+        sorted by blended score."""
+        if not doc_indices:
+            return []
+        ce = self._cross_encoder_scores(text, doc_indices)
+        base = np.asarray([base_scores[i] for i in doc_indices],
+                          dtype=np.float64)
+        weight = min(1.0, max(0.0, float(getattr(
+            self.config, "cross_encoder_weight", 0.5))))
+        # Rank-normalise with a positive shift: base scores may be
+        # negative, and rank_normalise zeroes non-positive entries.
+        base_rank = rank_normalise(
+            (base - base.min() + 1e-9)[None, :])[0]
+        ce_rank = rank_normalise((ce - ce.min() + 1e-9)[None, :])[0]
+        blended = (1.0 - weight) * base_rank + weight * ce_rank
+        order = np.argsort(-blended, kind="stable")
+        return [(int(doc_indices[j]), float(blended[j]), float(ce[j]))
+                for j in order]
+
     def query(self, text: str, model: dict[str, Any], *,
               top_k: int = 5,
               exclude_doc_id: str | None = None) -> list[dict[str, Any]]:
-        """Rank documents for an arbitrary natural-language query."""
+        """Rank documents for an arbitrary natural-language query.
+
+        With ``cross_encoder_enabled`` (or an injected scorer) the
+        top ``cross_encoder_top_n`` candidates are reranked by the
+        cross-encoder layer; results then carry ``base_score`` and
+        ``cross_encoder_score`` alongside the blended ``score``."""
         top_k = max(0, int(top_k))
         if top_k == 0:
             return []
         scores, _ = self.query_features(text, model)
-        k = min(self.nd, top_k + (1 if exclude_doc_id else 0))
+        use_ce = bool(getattr(self.config, "cross_encoder_enabled", False)
+                      or self._cross_encoder_scorer is not None)
+        pool = top_k
+        if use_ce:
+            pool = max(pool, int(getattr(self.config,
+                                     "cross_encoder_top_n", 20)))
+        k = min(self.nd, pool + (1 if exclude_doc_id else 0))
         cand = np.argpartition(-scores, k - 1)[:k] if k else []
+        ranked = [(int(idx), float(scores[idx]), None)
+                  for idx in (cand[np.argsort(-scores[cand])] if k else [])]
+        if use_ce and ranked:
+            ranked = self.rerank_cross_encoder(
+                text, [idx for idx, _score, _ce in ranked], scores)
         results = []
-        for idx in cand[np.argsort(-scores[cand])] if k else []:
-            doc = self.documents[int(idx)]
+        for idx, score, ce_score in ranked:
+            doc = self.documents[idx]
             if exclude_doc_id and doc.doc_id == exclude_doc_id:
                 continue
-            results.append({
+            item: dict[str, Any] = {
                 "doc_id": doc.doc_id, "title": doc.title,
-                "label": doc.label, "score": round(float(scores[idx]), 4),
-            })
+                "label": doc.label, "score": round(float(score), 4),
+            }
+            if ce_score is not None:
+                item["base_score"] = round(float(scores[idx]), 4)
+                item["cross_encoder_score"] = round(float(ce_score), 4)
+            results.append(item)
             if len(results) >= top_k:
                 break
         return results

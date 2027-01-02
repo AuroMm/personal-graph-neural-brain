@@ -3,6 +3,8 @@
 Retrieval core:  ``pgnr train`` / ``pgnr query``
 Personal brain:  ``pgnr brain context|query|remember|feedback|profile|forget|train``
 Reports:         ``pgnr brain scan|growth|owner-model|doctor [--e2e]``
+Product:         ``pgnr import`` / ``pgnr watch`` / ``pgnr people`` /
+                 ``pgnr brain starmap|cite``
 """
 
 from __future__ import annotations
@@ -184,6 +186,17 @@ def _brain_parser(
     p.add_argument("--answers", help="JSON dict of kind -> answer")
     p = common(actions.add_parser("export-graph", help="interactive HTML graph view"))
     p.add_argument("--out", default="brain-graph.html")
+    p = common(actions.add_parser(
+        "starmap", help="interactive star map HTML (click node -> neighbours)"))
+    p.add_argument("--out", default="brain-starmap.html")
+    p.add_argument("--max-nodes", type=int, default=300)
+    p = common(actions.add_parser(
+        "cite", help="auto citation feedback: scan an answer for doc_ids"))
+    p.add_argument("--answer", help="the finished answer text")
+    p.add_argument("--answer-file", help="file holding the finished answer")
+    p.add_argument("--trace-id", help="trace_id from the context pack "
+                                      "(default: embedded in the answer)")
+    p.add_argument("--query", default="", help="task/query for the feedback")
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -267,8 +280,123 @@ def main(argv: list[str] | None = None) -> int:
                     help="person's confirmation token (required only when "
                          "PGNR_REQUIRE_CONFIRMATION=1)")
 
+    imp = sub.add_parser(
+        "import", help="import PDF/DOCX/ChatGPT/Claude/Obsidian as Markdown")
+    imp.add_argument("paths", nargs="+",
+                     help="file(s) or directorie(s) to import")
+    imp.add_argument("--dest", required=True,
+                     help="directory for the imported .md mirror "
+                          "(add it as a brain --source)")
+    imp.add_argument("--source-tier", choices=["owner_file", "external"],
+                     default="owner_file",
+                     help="trust tier for imported material")
+    imp.add_argument("--obsidian", action="store_true",
+                     help="treat directories as Obsidian vaults")
+
+    watch = sub.add_parser(
+        "watch", help="poll sources and absorb changes into the brain")
+    watch.add_argument("--source", action="append", default=[])
+    watch.add_argument("--state", default=".pgnr")
+    watch.add_argument("--interval", type=float, default=2.0,
+                       help="poll interval seconds (default 2)")
+    watch.add_argument("--debounce", type=float, default=0.5,
+                       help="seconds a burst must settle (default 0.5)")
+    watch.add_argument("--max-polls", type=int, default=None,
+                       help="stop after N polls (default: run until Ctrl-C)")
+    watch.add_argument("--hash", action="store_true",
+                       help="hash file contents each poll (catches "
+                            "same-size edits with restored mtime)")
+
+    people = sub.add_parser(
+        "people", help="multi-person namespaces with per-person consent")
+    pactions = people.add_subparsers(dest="people_action", required=True)
+
+    def people_common(p: argparse.ArgumentParser) -> argparse.ArgumentParser:
+        p.add_argument("--root", default=".pgnr-people",
+                       help="people root directory")
+        return p
+
+    p = people_common(pactions.add_parser("register",
+                                          help="register + record consent"))
+    p.add_argument("--person", required=True)
+    p.add_argument("--source", action="append", default=[], required=True)
+    p.add_argument("--yes", action="store_true",
+                   help="the person explicitly consents to these sources")
+    p.add_argument("--note", default="")
+    people_common(pactions.add_parser("list", help="list registered people"))
+    for name, help_text in (("check", "consent check, nothing ingested"),
+                            ("revoke", "revoke consent (stop switch)"),
+                            ("delete", "delete namespace (needs --yes)")):
+        p = people_common(pactions.add_parser(name, help=help_text))
+        p.add_argument("--person", required=True)
+        if name == "delete":
+            p.add_argument("--yes", action="store_true")
+
     _brain_parser(sub)
     args = parser.parse_args(argv)
+
+    if args.command == "import":
+        from .importers import import_paths, write_imported_markdown
+        try:
+            documents = import_paths(args.paths, source=args.source_tier,
+                                     obsidian=args.obsidian)
+            written = write_imported_markdown(documents, args.dest)
+        except (ValueError, OSError) as exc:
+            print(str(exc))
+            return 2
+        print(json.dumps({"imported": len(documents),
+                          "dest": args.dest,
+                          "files": [str(p) for p in written]},
+                         ensure_ascii=False, indent=1))
+        return 0
+    if args.command == "watch":
+        if args.interval <= 0 or args.debounce < 0:
+            print("--interval must be > 0 and --debounce >= 0")
+            return 2
+        if args.max_polls is not None and args.max_polls <= 0:
+            print("--max-polls must be positive")
+            return 2
+        watch_sources: list[str | Path] = list(
+            args.source or _config_sources(args.state) or [])
+        if not watch_sources:
+            print("No --source given and no onboard config; pass --source.")
+            return 2
+        from .watch import watch_brain
+        try:
+            absorbed = watch_brain(
+                watch_sources, args.state, interval=args.interval,
+                debounce=args.debounce, max_polls=args.max_polls,
+                hash_content=args.hash,
+                on_absorb=lambda result: print(
+                    json.dumps(result, ensure_ascii=False), flush=True))
+        except (ValueError, OSError, PermissionError) as exc:
+            print(str(exc))
+            return 2
+        except KeyboardInterrupt:
+            return 0
+        print(json.dumps({"absorbed_bursts": absorbed}))
+        return 0
+    if args.command == "people":
+        from .multi_person import MultiPersonBrain
+        manager = MultiPersonBrain(args.root)
+        try:
+            if args.people_action == "register":
+                result = manager.register(args.person, args.source,
+                                          consent=args.yes, note=args.note)
+            elif args.people_action == "list":
+                result = manager.list_people()
+            elif args.people_action == "check":
+                result = manager.check_consent(args.person)
+            elif args.people_action == "revoke":
+                result = manager.revoke(args.person)
+            else:  # delete
+                result = manager.delete_person(args.person,
+                                               confirm=args.yes)
+        except (ValueError, KeyError, PermissionError) as exc:
+            print(str(exc))
+            return 2
+        print(json.dumps(result, ensure_ascii=False, indent=1))
+        return 0
 
     if args.command == "learn":
         from .github_learning import ingest_repo_note, plan_learning, search_github
@@ -427,6 +555,9 @@ def main(argv: list[str] | None = None) -> int:
         if not 0 <= getattr(args, "rounds", 0) <= MAX_ROUNDS:
             print(f"--rounds must be between 0 and {MAX_ROUNDS}")
             return 2
+        if not 1 <= getattr(args, "max_nodes", 1) <= 5000:
+            print("--max-nodes must be between 1 and 5000")
+            return 2
         # Same clamp as HTTP/MCP: top_k into [1, MAX_TOP_K].
         if hasattr(args, "top_k"):
             args.top_k = clamp_top_k(args.top_k)
@@ -569,6 +700,28 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps(brain.check_changes(), ensure_ascii=False, indent=1))
         elif args.action == "export-graph":
             print(brain.export_graph(args.out))
+        elif args.action == "starmap":
+            from .starmap import export_starmap
+            print(export_starmap(brain, args.out,
+                                 max_nodes=args.max_nodes))
+        elif args.action == "cite":
+            if bool(args.answer) == bool(args.answer_file):
+                print("cite needs exactly one of --answer / --answer-file")
+                return 2
+            answer = args.answer
+            if args.answer_file:
+                try:
+                    answer = Path(args.answer_file).expanduser().read_text(
+                        encoding="utf-8")
+                except OSError as exc:
+                    print(str(exc))
+                    return 2
+            from .watch import auto_citation_feedback
+            result = auto_citation_feedback(
+                brain, answer or "", trace_id=args.trace_id,
+                query=args.query)
+            print(json.dumps(result, ensure_ascii=False))
+            return 0 if result["learned"] or not result["cited_doc_ids"] else 2
         elif args.action == "train":
             model = brain.train(rounds=args.rounds)
             print(f"trained: test Hit@5={model['test']['Hit5']} "

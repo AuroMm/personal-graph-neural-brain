@@ -274,4 +274,4 @@ def test_adapter_modules_fully_annotated_and_mypy_configured():
     assert any(dep.startswith("mypy")
                for dep in config["project"]["optional-dependencies"]["dev"])
     assert config["tool"]["mypy"]["disallow_untyped_defs"] is True
-    assert len(config["tool"]["mypy"]["files"]) == 5
+    assert len(config["tool"]["mypy"]["files"]) == 7

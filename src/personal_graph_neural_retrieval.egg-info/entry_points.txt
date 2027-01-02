@@ -1,0 +1,3 @@
+[console_scripts]
+pgnr = pgnr.cli:main
+pgnr-mcp = pgnr.mcp_server:main
