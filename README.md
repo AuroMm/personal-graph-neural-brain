@@ -9,9 +9,9 @@
 [![Tests](https://img.shields.io/badge/tests-25%20passing-brightgreen.svg)](tests/)
 [![Local first](https://img.shields.io/badge/local--first-no%20API%20key-purple.svg)](docs/PRIVACY.md)
 
-## 基于反洗钱图神经网络训练的 Agent Skill —— 李靖提出
+## 基于反洗钱图神经网络训练的 Agent Skill<br>李靖提出
 
-> **这是李靖（JING）想出来的。**
+> **本项目由李靖（JING）原创提出。**
 > 反洗钱里用图神经网络追踪实体与关系：风险沿关系传播、从可疑种子扩散找整个网络、
 > 研判处置结果回头训练模型。把同一套方法迁移到个人智能体——
 > **智能体已有的全部知识、技能、记忆都放进图里练，相关性沿关系传播，
