@@ -199,20 +199,31 @@ def _dedupe(documents: list[Document]) -> tuple[list[Document], dict]:
 
 
 def _source_fingerprint(sources: list[str]) -> str:
-    """Cheap fingerprint of source files (path + mtime + size)."""
+    """Cheap fingerprint: source roots + immediate children stats.
+
+    Walking tens of thousands of files on every call defeats the cache.
+    Deep changes are caught by ``check_changes`` / re-onboarding; the
+    shallow fingerprint catches added/removed top-level material and
+    edits to root-level files (MEMORY.md, skills, notes folders).
+    """
     h = hashlib.sha1()
     for source in sources:
         root = Path(source).expanduser()
-        files = [root] if root.is_file() else [
-            Path(dp) / fn for dp, dns, fns in os.walk(root)
-            for fn in fns if Path(fn).suffix.lower() in (".md", ".txt", ".jsonl", ".json")
-            and not any(part in _SKIP_DIRS or part.startswith(".") for part in Path(dp).parts)]
-        for fp in sorted(files):
+        try:
+            st = root.stat()
+            h.update(f"{root}|{st.st_mtime}|{st.st_size}\n".encode())
+        except OSError:
+            continue
+        if root.is_dir():
             try:
-                st = fp.stat()
-                h.update(f"{fp}|{st.st_mtime}|{st.st_size}\n".encode())
+                for child in sorted(root.iterdir()):
+                    try:
+                        st = child.stat()
+                        h.update(f"{child}|{st.st_mtime}|{st.st_size}\n".encode())
+                    except OSError:
+                        continue
             except OSError:
-                continue
+                pass
     return h.hexdigest()
 
 
