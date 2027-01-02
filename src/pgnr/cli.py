@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
+import sys
 from pathlib import Path
 
 from .corpus import load_markdown_corpus
@@ -16,6 +18,26 @@ from .discovery import discover, install_skill, onboard
 from .ingest_feedback import mcp_config_snippet, write_mcp_config
 from .personal import FACT_KINDS, PersonalBrain
 from .pipeline import GraphRetriever, SearchConfig, write_run_outputs
+
+
+def _config_sources(state: str) -> list[str] | None:
+    """Sources recorded by onboard, type-validated.
+
+    A corrupted config (e.g. ``"sources": "abc"``) must not be split
+    into per-character sources; anything but list[str] is ignored.
+    """
+    config_file = Path(state).expanduser() / "config.json"
+    if not config_file.exists():
+        return None
+    try:
+        sources = json.loads(
+            config_file.read_text(encoding="utf-8")).get("sources")
+    except (json.JSONDecodeError, OSError, AttributeError):
+        return None
+    if (isinstance(sources, list) and sources
+            and all(isinstance(x, str) and x for x in sources)):
+        return sources
+    return None
 
 
 def _load_tools(path: str | None) -> list[str]:
@@ -186,7 +208,7 @@ def main(argv: list[str] | None = None) -> int:
     inst.add_argument("--state", default=".pgnr")
     inst.add_argument("--mcp-config", action="store_true",
                       help="print the standard mcpServers JSON snippet "
-                           "(pgnr-mcp + PGNR_SOURCES/PGNR_STATE env)")
+                           "(pgnr-mcp + PGNR_SOURCES_JSON/PGNR_STATE env)")
     inst.add_argument("--mcp-config-path",
                       help="merge the snippet into this MCP config file "
                            "without overwriting other servers")
@@ -209,6 +231,14 @@ def main(argv: list[str] | None = None) -> int:
     li = lactions.add_parser("ingest", help="save a repo README as a learning note")
     li.add_argument("--repo", required=True, help="owner/name")
     li.add_argument("--dest", default="learning-notes")
+    li.add_argument("--known-capability", action="append", default=[],
+                    help="capability id already covered; repeatable "
+                         "(exact-id dedupe in the audit)")
+    li.add_argument("--state", default=".pgnr",
+                    help="state dir holding the confirmation token file")
+    li.add_argument("--confirm-token",
+                    help="person's confirmation token (required only when "
+                         "PGNR_REQUIRE_CONFIRMATION=1)")
 
     _brain_parser(sub)
     args = parser.parse_args(argv)
@@ -216,24 +246,63 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "learn":
         from .github_learning import ingest_repo_note, plan_learning, search_github
         if args.learn_action == "plan":
+            if args.rounds <= 0:
+                print("--rounds must be positive")
+                return 2
             profile = {"maturity": {"score": 0}, "interactions_learned_from": 0}
-            if args.source:
-                profile = PersonalBrain(args.source, args.state).profile()
+            sources = args.source or _config_sources(args.state)
+            if sources:
+                profile = PersonalBrain(sources, args.state).profile()
             print(json.dumps(plan_learning(profile, rounds=args.rounds),
                              ensure_ascii=False, indent=1))
         elif args.learn_action == "search":
-            print(json.dumps(search_github(args.track, limit=args.limit),
-                             ensure_ascii=False, indent=1))
+            if args.limit <= 0:
+                print("--limit must be positive")
+                return 2
+            try:
+                print(json.dumps(search_github(args.track, limit=args.limit),
+                                 ensure_ascii=False, indent=1))
+            except ValueError as exc:
+                print(str(exc))
+                return 2
         elif args.learn_action == "ingest":
-            print(ingest_repo_note(args.repo, args.dest))
+            try:
+                print(ingest_repo_note(
+                    args.repo, args.dest,
+                    known_capabilities=args.known_capability or None,
+                    state_dir=args.state,
+                    confirm_token=args.confirm_token))
+            except (ValueError, PermissionError) as exc:
+                print(str(exc))
+                return 2
         return 0
     if args.command == "serve":
-        import os
-        if args.source:
-            os.environ["PGNR_SOURCES"] = os.pathsep.join(args.source)
-        os.environ["PGNR_STATE"] = args.state
-        from .http_server import serve
-        serve(args.host, args.port)
+        if args.host not in ("127.0.0.1", "::1"):
+            print(f"refusing to serve on non-loopback host {args.host!r}: "
+                  "this API exposes the owner's private notes over "
+                  "plaintext HTTP; bind 127.0.0.1/::1 and put a TLS "
+                  "reverse proxy in front for remote access",
+                  file=sys.stderr)
+            return 2
+        if not (0 < args.port < 65536):
+            print("--port must be in 1..65535")
+            return 2
+        saved_env = {k: os.environ.get(k) for k in
+                     ("PGNR_SOURCES_JSON", "PGNR_SOURCES", "PGNR_STATE")}
+        try:
+            if args.source:
+                # JSON array form: a path may contain os.pathsep (item 50).
+                os.environ["PGNR_SOURCES_JSON"] = json.dumps(args.source)
+                os.environ.pop("PGNR_SOURCES", None)
+            os.environ["PGNR_STATE"] = args.state
+            from .http_server import serve
+            serve(args.host, args.port)
+        finally:
+            for key, value in saved_env.items():
+                if value is None:
+                    os.environ.pop(key, None)
+                else:
+                    os.environ[key] = value
         return 0
     if args.command == "discover":
         print(json.dumps(discover(args.root or None, deep=args.deep), ensure_ascii=False, indent=1))
@@ -243,19 +312,11 @@ def main(argv: list[str] | None = None) -> int:
             print("Nothing to install: pass --target <skill dir> and/or "
                   "--mcp-config [--mcp-config-path <file>].")
             return 2
-        sources = args.source or None
-        if sources is None:  # default: what onboard recorded for this state
-            config_file = Path(args.state).expanduser() / "config.json"
-            if config_file.exists():
-                try:
-                    sources = json.loads(
-                        config_file.read_text(encoding="utf-8")).get("sources") or None
-                except (json.JSONDecodeError, OSError):
-                    sources = None
+        sources = args.source or _config_sources(args.state)
+        parts: dict = {}
         if args.target:
-            print(json.dumps(install_skill(args.target, sources=sources,
-                                           state_dir=args.state),
-                             ensure_ascii=False, indent=1))
+            parts["skill"] = install_skill(args.target, sources=sources,
+                                           state_dir=args.state)
         if args.mcp_config_path:
             try:
                 result = write_mcp_config(args.mcp_config_path, sources=sources,
@@ -263,16 +324,23 @@ def main(argv: list[str] | None = None) -> int:
             except ValueError as exc:
                 print(str(exc))
                 return 2
-            print(json.dumps({k: result[k] for k in
-                              ("written_to", "merged", "servers")},
-                             ensure_ascii=False, indent=1))
+            parts["mcp"] = {k: result[k] for k in
+                            ("written_to", "merged", "servers")}
         elif args.mcp_config:
-            # Pure snippet on stdout when no --target output precedes it,
-            # so it can be piped straight into an MCP config file.
-            print(json.dumps(mcp_config_snippet(sources, args.state),
+            parts["mcp_snippet"] = mcp_config_snippet(sources, args.state)
+        if len(parts) == 1:
+            # Single component keeps its historical flat shape; the bare
+            # MCP snippet stays pipeable into a config file.
+            print(json.dumps(next(iter(parts.values())),
                              ensure_ascii=False, indent=2))
+        else:
+            # Never emit two concatenated JSON objects on stdout.
+            print(json.dumps(parts, ensure_ascii=False, indent=1))
         return 0
     if args.command == "onboard":
+        if args.rounds < 0:
+            print("--rounds must be >= 0")
+            return 2
         sources = args.source
         if sources and not args.yes:
             # Explicit --source is not consent by itself: require --yes or
@@ -285,8 +353,10 @@ def main(argv: list[str] | None = None) -> int:
                     consent_sources = consent.get("sources", [])
                 except (json.JSONDecodeError, OSError):
                     consent_sources = []
-            wanted = {str(Path(s).expanduser()) for s in sources}
-            if not wanted.issubset(set(consent_sources)):
+            wanted = {str(Path(s).expanduser().resolve()) for s in sources}
+            recorded = {str(Path(s).expanduser().resolve())
+                        for s in consent_sources if isinstance(s, str)}
+            if not wanted.issubset(recorded):
                 print("Consent required — nothing ingested. Re-run with --yes "
                       "to confirm ingestion of: " + ", ".join(sources))
                 return 2
@@ -311,18 +381,46 @@ def main(argv: list[str] | None = None) -> int:
         print("smoke hits:", [h["doc_id"] for h in report["smoke_hits"]])
         return 0
     if args.command == "brain":
-        sources = args.source
-        if not sources:  # default: what onboard recorded
+        # Parameter boundaries first, before building the brain.
+        if getattr(args, "top_k", 1) <= 0:
+            print("--top-k must be positive")
+            return 2
+        if getattr(args, "token_budget", 1) <= 0:
+            print("--token-budget must be positive")
+            return 2
+        if getattr(args, "days", 1) <= 0:
+            print("--days must be positive")
+            return 2
+        if getattr(args, "rounds", 0) < 0:
+            print("--rounds must be >= 0")
+            return 2
+        sources = args.source or _config_sources(args.state) or []
+        if not sources:
             config_file = Path(args.state).expanduser() / "config.json"
-            if config_file.exists():
-                try:
-                    sources = json.loads(config_file.read_text(encoding="utf-8")).get("sources", [])
-                except (json.JSONDecodeError, OSError):
-                    sources = []
-            if not sources:
-                print("No --source given and no onboard config at "
-                      f"{config_file}; run `pgnr onboard --yes` first or pass --source.")
-                return 2
+            if args.action == "doctor":
+                # Doctor must diagnose a missing/broken setup, not
+                # refuse to run because of it.
+                state_dir = Path(args.state).expanduser()
+                checks = [
+                    {"check": "onboard config present", "ok": False,
+                     "detail": f"missing_config: {config_file}"},
+                    {"check": "state directory exists",
+                     "ok": state_dir.exists(),
+                     "detail": str(state_dir)},
+                    {"check": "brain state present",
+                     "ok": (state_dir / "brain_state.json").exists(),
+                     "detail": str(state_dir / "brain_state.json")},
+                ]
+                if args.e2e:
+                    checks.append({"check": "doctor e2e", "ok": False,
+                                   "detail": "skipped: no sources"})
+                print(json.dumps({"ok": False, "missing_config": True,
+                                  "checks": checks},
+                                 ensure_ascii=False, indent=1))
+                return 1
+            print("No --source given and no onboard config at "
+                  f"{config_file}; run `pgnr onboard --yes` first or pass --source.")
+            return 2
         brain = PersonalBrain(sources, args.state)
         if args.action == "context":
             print(brain.context_pack(args.task, top_k=args.top_k,
@@ -395,9 +493,15 @@ def main(argv: list[str] | None = None) -> int:
                       else brain.growth(days=args.days) if args.action == "growth"
                       else brain.owner_model())
             if args.out:
-                Path(args.out).expanduser().write_text(
-                    report["markdown"], encoding="utf-8")
-                print(args.out)
+                out_path = Path(args.out).expanduser()
+                out_path.parent.mkdir(parents=True, exist_ok=True)
+                out_path.write_text(report["markdown"], encoding="utf-8")
+                if args.json:
+                    print(json.dumps({k: v for k, v in report.items()
+                                      if k != "markdown"},
+                                     ensure_ascii=False, indent=1))
+                else:
+                    print(args.out)
             elif args.json:
                 print(json.dumps({k: v for k, v in report.items()
                                   if k != "markdown"},
@@ -410,7 +514,15 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps(brain.learn_from_message(args.text), ensure_ascii=False))
         elif args.action == "interview":
             if args.answers:
-                print(json.dumps(brain.record_interview(json.loads(args.answers)),
+                try:
+                    answers = json.loads(args.answers)
+                except json.JSONDecodeError as exc:
+                    print(f"--answers is not valid JSON: {exc}")
+                    return 2
+                if not isinstance(answers, dict):
+                    print("--answers must be a JSON object of kind -> answer")
+                    return 2
+                print(json.dumps(brain.record_interview(answers),
                                  ensure_ascii=False))
             else:
                 print(json.dumps(brain.interview_questions(), ensure_ascii=False, indent=1))
@@ -424,18 +536,24 @@ def main(argv: list[str] | None = None) -> int:
                   f"Hit@10={model['test']['Hit10']} (protocol={model['protocol']})")
         return 0
 
-    documents = load_markdown_corpus(args.corpus)
-    config = SearchConfig(
-        rounds=getattr(args, "rounds", 30),
-        protocol=getattr(args, "protocol", "heldout"),
-        seed=getattr(args, "seed", 20270101),
-        max_nodes=getattr(args, "max_nodes", 35_000),
-        tools=_load_tools(args.tools),
-    )
-    retriever = GraphRetriever(documents, config)
-    print(f"graph: {retriever.graph_stats}")
-
     if args.command == "train":
+        if args.rounds < 0 or args.max_nodes <= 0:
+            print("--rounds must be >= 0 and --max-nodes positive")
+            return 2
+        try:
+            documents = load_markdown_corpus(args.corpus)
+            tools = _load_tools(args.tools)
+        except OSError as exc:
+            print(str(exc))
+            return 2
+        if not documents:
+            print(f"no Markdown documents found in {args.corpus}")
+            return 2
+        config = SearchConfig(rounds=args.rounds, protocol=args.protocol,
+                              seed=args.seed, max_nodes=args.max_nodes,
+                              tools=tools)
+        retriever = GraphRetriever(documents, config)
+        print(f"graph: {retriever.graph_stats}")
         result = retriever.search()
         paths = write_run_outputs(result, args.out)
         model = result["model"]
@@ -445,7 +563,58 @@ def main(argv: list[str] | None = None) -> int:
             print(f"{name}: {path}")
         return 0
 
-    model = json.loads(Path(args.model).read_text(encoding="utf-8"))
+    # query: restore the training configuration + saved GNN weights
+    # from model.json; inference builds the full (transductive) graph
+    # and never retrains.
+    if args.top_k <= 0:
+        print("--top-k must be positive")
+        return 2
+    try:
+        model = json.loads(Path(args.model).expanduser()
+                           .read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        print(f"cannot read model {args.model}: {exc}")
+        return 2
+    if not isinstance(model, dict) or "spec" not in model \
+            or "weights" not in model:
+        print(f"model {args.model} is missing 'spec'/'weights'")
+        return 2
+    try:
+        documents = load_markdown_corpus(args.corpus)
+        tools = _load_tools(args.tools)
+    except OSError as exc:
+        print(str(exc))
+        return 2
+    if not documents:
+        print(f"no Markdown documents found in {args.corpus}")
+        return 2
+    saved = model.get("config") or {}
+    known = {f for f in SearchConfig.__dataclass_fields__}
+    config_kwargs = {k: v for k, v in saved.items() if k in known}
+    config_kwargs.update(rounds=0, protocol="transductive")
+    if tools:
+        config_kwargs["tools"] = tools
+    gnn_params = None
+    weights_rel = model.get("gnn_weights_path")
+    if weights_rel:
+        weights_path = Path(args.model).expanduser().parent / weights_rel
+        try:
+            import numpy as np
+            with np.load(weights_path) as data:
+                gnn_params = {k: data[k] for k in data.files}
+        except (OSError, ValueError) as exc:
+            print(f"cannot load GNN weights {weights_path}: {exc}",
+                  file=sys.stderr)
+            return 2
+    elif (model.get("gnn") or {}).get("enabled"):
+        print("warning: model has no saved GNN weights (trained before "
+              "weights were persisted); GNN feature disabled for this "
+              "query — retrain to persist weights", file=sys.stderr)
+        config_kwargs["gnn_enabled"] = False
+    config = SearchConfig(**config_kwargs)
+    retriever = GraphRetriever(documents, config, gnn_params=gnn_params,
+                               train_gnn=False)
+    print(f"graph: {retriever.graph_stats}")
     for rank, hit in enumerate(retriever.query(args.query, model, top_k=args.top_k), 1):
         print(f"{rank}. [{hit['label']}] {hit['title']}  ({hit['doc_id']}, score={hit['score']})")
     return 0

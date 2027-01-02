@@ -22,6 +22,7 @@ an interactive confirmation before calling it.
 
 from __future__ import annotations
 
+import datetime as _dt
 import json
 import os
 import re
@@ -31,7 +32,8 @@ from pathlib import Path
 
 from .corpus import SENSITIVE_NAME as _SENSITIVE, is_sensitive_path
 from .ingest_feedback import estimate_ingest, mcp_config_snippet
-from .personal import PersonalBrain
+from .personal import (PersonalBrain, _atomic_write_bytes, _dedupe_source_paths,
+                       _file_lock, _normalise_sources)
 
 _DOC_SUFFIXES = {".md", ".txt", ".jsonl", ".json"}
 _SKIP_DIRS = {".git", "__pycache__", "node_modules", ".venv", "venv",
@@ -72,6 +74,7 @@ class Candidate:
     sensitive_excluded: int = 0
     confidence: str = "known-layout"   # known-layout | scanned
     breakdown: dict = field(default_factory=dict)
+    deep: dict | None = None
 
     def to_dict(self) -> dict:
         return {**self.__dict__, "megabytes": round(self.bytes / 1e6, 2)}
@@ -82,15 +85,36 @@ def _inventory(path: Path) -> tuple[int, int, int, dict]:
     docs = size = sensitive = 0
     breakdown: dict[str, int] = {}
     if path.is_file():
-        if is_sensitive_path(path):
+        if is_sensitive_path(path) or path.name.startswith("."):
+            return 0, 0, 1, breakdown
+        try:
+            real = path.resolve(strict=True)
+        except OSError:
+            return 0, 0, 0, breakdown
+        if is_sensitive_path(real):
             return 0, 0, 1, breakdown
         ok = path.suffix.lower() in _DOC_SUFFIXES
-        return (1, path.stat().st_size if path.exists() else 0, 0, breakdown) if ok else (0, 0, 0, breakdown)
+        try:
+            size = path.stat().st_size
+        except OSError:
+            size = 0
+        return (1, size, 0, breakdown) if ok else (0, 0, 0, breakdown)
+    root_real = path.resolve()
     for dirpath, dirnames, filenames in os.walk(path):
         dirnames[:] = [d for d in dirnames if d not in _SKIP_DIRS
-                       and not d.startswith(".") and not is_sensitive_path(d)]
+                       and not d.startswith(".") and not is_sensitive_path(d)
+                       and not (Path(dirpath) / d).is_symlink()]
         for name in filenames:
             if is_sensitive_path(Path(dirpath) / name):
+                sensitive += 1
+                continue
+            if name.startswith("."):
+                continue
+            try:
+                real = (Path(dirpath) / name).resolve(strict=True)
+            except OSError:
+                continue
+            if is_sensitive_path(real) or not real.is_relative_to(root_real):
                 sensitive += 1
                 continue
             if Path(name).suffix.lower() in _DOC_SUFFIXES:
@@ -116,22 +140,28 @@ def discover(roots: list[str | Path] | None = None, *, max_depth: int = 3,
     explicit_roots = roots is not None
     if roots is None:
         roots = [Path.cwd(), Path.home()]
+    roots = _normalise_sources(roots)
     seen: set[str] = set()
     candidates: list[Candidate] = []
 
     def consider(path: Path, kind: str, label: str, confidence: str) -> None:
-        resolved = str(path.expanduser())
-        # A parent candidate already covers its children; skip duplicates and
-        # anything already inside an accepted candidate.
-        if resolved in seen or any(resolved.startswith(s + os.sep) for s in seen):
-            return
-        if any(s.startswith(resolved + os.sep) for s in seen):
-            return  # specific children already accepted; parent would duplicate
         if not path.exists():
             return
-        docs, size, sensitive, breakdown = _inventory(path)
+        resolved = str(path.expanduser().resolve())
+        # A parent candidate already covers its children; skip duplicates
+        # and anything already inside an accepted candidate.
+        if resolved in seen or any(resolved.startswith(s + os.sep) for s in seen):
+            return
+        docs, size, sensitive, breakdown = _inventory(Path(resolved))
         if docs == 0:
             return
+        # A newly found parent replaces already-accepted children (e.g.
+        # cwd was ~/.openclaw/workspace/memory, then home reveals the
+        # whole workspace): never discard the parent and lose the rest.
+        children = [s for s in seen if s.startswith(resolved + os.sep)]
+        if children:
+            candidates[:] = [c for c in candidates if c.path not in children]
+            seen.difference_update(children)
         seen.add(resolved)
         candidates.append(Candidate(resolved, kind, label, docs, size, sensitive, confidence, breakdown))
 
@@ -172,7 +202,7 @@ def discover(roots: list[str | Path] | None = None, *, max_depth: int = 3,
         # topics and freshness before the person decides.  Still local,
         # still nothing ingested.
         for candidate in candidates:
-            candidate.__dict__["deep"] = _deep_scan(Path(candidate.path))
+            candidate.deep = _deep_scan(Path(candidate.path))
     order = {"memory": 0, "skills": 1, "notes": 2, "conversations": 3, "workspace": 4}
     candidates.sort(key=lambda c: (order.get(c.kind, 9), -c.documents))
     total_docs = sum(c.documents for c in candidates)
@@ -187,7 +217,8 @@ def discover(roots: list[str | Path] | None = None, *, max_depth: int = 3,
         # BEFORE consent so the person can choose full vs skeleton first.
         "ingest_estimate": estimate_ingest(total_docs, total_bytes),
         "skeleton_estimate": estimate_ingest(total_docs, total_bytes, fast=True),
-        "estimated_train_seconds": round(2 + total_docs * 0.05, 1),
+        "estimated_train_seconds": estimate_ingest(
+            total_docs, total_bytes)["train_seconds"],
         "note": "Discovery is read-only. Nothing is ingested until the person "
                 "consents to specific sources. Secret-looking files are "
                 "excluded by name and never opened.",
@@ -233,9 +264,9 @@ def onboard(sources: list[str | Path], state_dir: str | Path = ".pgnr", *,
     anything is ingested.
     """
     started = time.time()
-    sources = list(sources)
+    sources = _dedupe_source_paths(_normalise_sources(sources))
     seed = bundled_seed_skills() if include_seed else None
-    if seed is not None and str(seed) not in [str(s) for s in sources]:
+    if seed is not None and seed.resolve() not in [q.resolve() for q in sources]:
         sources.append(seed)
         log(f"including bundled seed skills (part of the consented source "
             f"list below): {seed}")
@@ -252,23 +283,32 @@ def onboard(sources: list[str | Path], state_dir: str | Path = ".pgnr", *,
         f"({estimate['megabytes']} MB) [{estimate['formula']}]")
     # Consent is recorded BEFORE anything is ingested, and the recorded
     # list includes the bundled seed skills — no silent additions.
-    consent_sources = [str(Path(s).expanduser()) for s in sources]
+    consent_sources = [str(Path(s).expanduser().resolve()) for s in sources]
     state_path = Path(state_dir).expanduser()
     state_path.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(state_path, 0o700)
+    except OSError:
+        pass
     state_file = state_path / "brain_state.json"
-    existing = {}
-    if state_file.exists():
-        try:
-            existing = json.loads(state_file.read_text(encoding="utf-8"))
-        except (json.JSONDecodeError, OSError) as exc:
-            backup = state_file.with_suffix(".json.corrupt")
-            os.replace(state_file, backup)
-            raise RuntimeError(
-                f"brain state corrupt ({exc}); preserved at {backup}") from exc
-    existing["consent"] = {"ts": time.strftime("%Y-%m-%d %H:%M:%S"),
-                           "sources": consent_sources, "note": "onboard"}
-    state_file.write_text(json.dumps(existing, ensure_ascii=False, indent=1),
-                          encoding="utf-8")
+    with _file_lock(state_path / ".lock"):
+        existing = {}
+        if state_file.exists():
+            try:
+                existing = json.loads(state_file.read_text(encoding="utf-8"))
+                if not isinstance(existing, dict):
+                    raise ValueError("state is not a JSON object")
+            except (json.JSONDecodeError, OSError, ValueError) as exc:
+                backup = state_file.with_suffix(".json.corrupt")
+                os.replace(state_file, backup)
+                raise RuntimeError(
+                    f"brain state corrupt ({exc}); preserved at {backup}") from exc
+        existing["consent"] = {
+            "ts": _dt.datetime.now(_dt.timezone.utc).isoformat(timespec="seconds"),
+            "sources": consent_sources, "note": "onboard"}
+        _atomic_write_bytes(
+            state_file,
+            json.dumps(existing, ensure_ascii=False).encode("utf-8"), 0o600)
     brain = PersonalBrain(sources, state_dir, skeleton=fast)
     stats = brain.retriever.graph_stats
     mode = "skeleton" if fast else "full"
@@ -294,15 +334,19 @@ def onboard(sources: list[str | Path], state_dir: str | Path = ".pgnr", *,
     smoke_hits = brain.rank(smoke_query, top_k=3)
     config = {
         "sources": brain.sources, "state_dir": str(Path(state_dir).expanduser()),
-        "onboarded_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+        "onboarded_at": _dt.datetime.now(_dt.timezone.utc).isoformat(
+            timespec="seconds"),
         "mode": mode, "ingest_estimate": estimate,
         "graph_stats": stats, "trained": trained,
         "maturity": profile["maturity"],
     }
     config_path = Path(state_dir).expanduser() / "config.json"
-    config_path.parent.mkdir(parents=True, exist_ok=True)
-    config_path.write_text(json.dumps(config, ensure_ascii=False, indent=1),
-                           encoding="utf-8")
+    _atomic_write_bytes(
+        config_path,
+        json.dumps(config, ensure_ascii=False, indent=1).encode("utf-8"), 0o600)
+    # Manifest reflects the just-onboarded sources, so check_changes
+    # right after onboard does not report phantom changes.
+    brain.state["manifest"] = brain._source_manifest()
     brain.save()
     return {**config, "smoke_query": smoke_query, "smoke_hits": smoke_hits,
             "elapsed_s": round(time.time() - started, 1),
@@ -317,7 +361,11 @@ def install_skill(target_dir: str | Path, *, sources: list[str] | None = None,
     skill_src = Path(__file__).resolve().parents[2] / "SKILL.md"
     if not skill_src.exists():  # pip-installed: packaged copy
         skill_src = Path(__file__).resolve().parent / "SKILL.md"
-    skill_text = skill_src.read_text(encoding="utf-8") if skill_src.exists() else ""
+    if not skill_src.exists():
+        raise FileNotFoundError(f"bundled SKILL.md not found at {skill_src}")
+    skill_text = skill_src.read_text(encoding="utf-8")
+    if not skill_text.strip():
+        raise FileNotFoundError(f"bundled SKILL.md is empty: {skill_src}")
     (target / "SKILL.md").write_text(skill_text, encoding="utf-8")
     mcp_config = mcp_config_snippet(sources, state_dir)
     (target / "mcp.json").write_text(json.dumps(mcp_config, indent=2), encoding="utf-8")
@@ -337,17 +385,40 @@ def _deep_scan(path: Path, *, sample: int = 40) -> dict:
     """Headings, freshness and language mix from a bounded sample."""
     import re as _re
     from collections import Counter as _Counter
-    files = [path] if path.is_file() else [
-        p for p in path.rglob("*")
-        if p.is_file() and p.suffix.lower() in _DOC_SUFFIXES
-        and not is_sensitive_path(p)][:sample]
+    if path.is_file():
+        files = [path]
+    else:
+        files = []
+        root_real = path.resolve()
+        for dirpath, dirnames, filenames in os.walk(path):
+            dirnames[:] = [d for d in dirnames if d not in _SKIP_DIRS
+                           and not d.startswith(".")
+                           and not (Path(dirpath) / d).is_symlink()]
+            for name in sorted(filenames):
+                candidate = Path(dirpath) / name
+                if (name.startswith(".")
+                        or candidate.suffix.lower() not in _DOC_SUFFIXES
+                        or is_sensitive_path(candidate)):
+                    continue
+                try:
+                    real = candidate.resolve(strict=True)
+                except OSError:
+                    continue
+                if is_sensitive_path(real) or not real.is_relative_to(root_real):
+                    continue
+                files.append(candidate)
+                if len(files) >= sample:
+                    break
+            if len(files) >= sample:
+                break
     headings: _Counter = _Counter()
     newest = 0.0
     cjk = latin = 0
     for file in files:
         try:
             newest = max(newest, file.stat().st_mtime)
-            head = file.read_text(encoding="utf-8", errors="ignore")[:2000]
+            with file.open(encoding="utf-8", errors="ignore") as fh:
+                head = fh.read(2000)
         except OSError:
             continue
         for h in _re.findall(r"^#{1,3}\s+(.+)$", head, _re.M):

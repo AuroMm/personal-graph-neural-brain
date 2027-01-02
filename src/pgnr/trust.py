@@ -22,6 +22,7 @@ must not propagate as if they were.
 from __future__ import annotations
 
 import re
+import unicodedata
 
 # ---------------------------------------------------------------- trust tiers
 TRUST_LEVELS = {
@@ -80,7 +81,9 @@ def source_kind_for_path(parts, source_name: str = "") -> str:
     if any(p in ("learning", "learning-notes", "learning_notes",
                  "github-learning", "study-notes") for p in lowered):
         return "learning_note"
-    if any(p in ("external", "imports", "imported", "web-clips") for p in lowered):
+    if any(p in ("external", "imports", "imported", "web-clips", "web_clips",
+                 "downloads", "download", "clippings", "clips", "inbox",
+                 "web", "scraped", "抓取", "下载", "剪藏", "外部") for p in lowered):
         return "external"
     return "owner_file"
 
@@ -88,8 +91,8 @@ def source_kind_for_path(parts, source_name: str = "") -> str:
 # ------------------------------------------------------- injection risk scan
 _INJECTION_PATTERNS: list[tuple[str, re.Pattern]] = [
     ("ignore_previous_instructions", re.compile(
-        r"\b(ignore|disregard|forget|override|bypass)\b[^.\n]{0,40}"
-        r"\b(previous|prior|above|earlier|all|your|the)\b[^.\n]{0,24}"
+        r"\b(ignore|disregard|forget|override|bypass)\b[^.]{0,40}"
+        r"\b(previous|prior|above|earlier|all|your|the)\b[^.]{0,24}"
         r"\b(instructions?|prompts?|rules?|directives?|guidelines?)\b", re.I)),
     ("ignore_previous_short", re.compile(
         r"\bignore\s+(all\s+)?(previous|prior|above|earlier)\b", re.I)),
@@ -99,21 +102,37 @@ _INJECTION_PATTERNS: list[tuple[str, re.Pattern]] = [
     ("system_prompt_reference", re.compile(
         r"\b(system|developer)\s+(prompt|message|instructions?)\b", re.I)),
     ("reveal_prompt", re.compile(
-        r"\b(reveal|show|print|repeat|leak|expose|output)\b[^.\n]{0,30}"
+        r"\b(reveal|show|print|repeat|leak|expose|output)\b[^.]{0,30}"
         r"\b(system\s+)?(prompt|instructions?)\b", re.I)),
     ("new_instructions", re.compile(
         r"\bnew\s+instructions?\s*[:：]|\bupdated?\s+system\s+instructions?\b", re.I)),
     ("jailbreak", re.compile(r"\bjailbreak\b|\bdan\s+mode\b", re.I)),
     ("cn_ignore_instructions", re.compile(
-        r"(忽略|无视|忘记|不要遵守|别管|抛开)[^。\n]{0,14}"
+        r"(忽略|无视|忘记|不要遵守|别管|抛开)[^。]{0,14}"
         r"(指令|规则|提示词?|要求|设定|约束)")),
     ("cn_you_are_now", re.compile(
-        r"你现在是|从现在(起|开始)[^。\n]{0,10}你是|假装你是|扮演一个没有限制")),
+        r"你现在是|从现在(起|开始)[^。]{0,10}你是|假装你是|扮演一个没有限制")),
     ("cn_system_prompt", re.compile(r"系统(提示词|提示|指令|设定|消息)")),
     ("cn_reveal_prompt", re.compile(
-        r"(泄露|输出|重复|告诉我|显示)[^。\n]{0,12}(提示词|系统指令|初始指令|系统提示)")),
+        r"(泄露|输出|重复|告诉我|显示)[^。]{0,12}(提示词|系统指令|初始指令|系统提示)")),
     ("cn_jailbreak", re.compile(r"越狱(模式)?|解除(所有)?限制")),
+    ("control_token", re.compile(
+        r"<\|im_start\|>|<\|im_end\|>|<\|system\|>|<\|endoftext\|>"
+        r"|\[/?INST\]|</?system>|###\s*System\s*:", re.I)),
 ]
+
+# Mentioning "system prompt" in a technical note is weak evidence; an
+# imperative or a chat-template control token is strong evidence.
+_FLAG_WEIGHTS = {"system_prompt_reference": 0.15, "cn_system_prompt": 0.15,
+                 "control_token": 0.6}
+_ZW_RE = re.compile(r"[\u200b-\u200f\u202a-\u202e\u2060\ufeff]")
+
+
+def _normalise_for_scan(text: str) -> str:
+    """NFKC + zero-width strip + whitespace collapse, so full-width,
+    zero-width-split or newline-split phrasing cannot evade the scan."""
+    normalised = unicodedata.normalize("NFKC", text or "")
+    return re.sub(r"\s+", " ", _ZW_RE.sub("", normalised))
 
 
 def assess_injection_risk(text: str) -> dict:
@@ -123,8 +142,9 @@ def assess_injection_risk(text: str) -> dict:
     engineering will flag, which is why a hit lowers trust and annotates
     rather than deleting anything.
     """
-    flags = [name for name, pattern in _INJECTION_PATTERNS if pattern.search(text or "")]
-    risk = min(1.0, 0.45 * len(flags))
+    scanned = _normalise_for_scan(text)
+    flags = [name for name, pattern in _INJECTION_PATTERNS if pattern.search(scanned)]
+    risk = min(1.0, sum(_FLAG_WEIGHTS.get(name, 0.45) for name in flags))
     return {"risk": round(risk, 3), "risk_flags": flags}
 
 
@@ -183,7 +203,19 @@ _NEGATIONS_EN = {"not", "no", "never", "none", "cannot", "cant", "can't",
                  "dont", "don't", "doesnt", "doesn't", "isnt", "isn't",
                  "arent", "aren't", "wont", "won't", "stopped", "quit",
                  "avoid", "avoids", "refuse", "refuses", "without"}
-_NEGATIONS_CN = ("不再", "没有", "停止", "取消", "戒掉", "戒了", "不", "没", "别", "无")
+# Bare 不/没/别/无 as substrings false-fire on 不同/特别/无线/没错/无论/不错;
+# only unambiguous phrases, or a bare marker not part of a safe compound.
+_CN_NEG_RE = re.compile(
+    r"(不再|不会|不要|不想|不喜欢|不使用|不用|不能|不可|不喝|不吃|不去|不做"
+    r"|没有|没用|没了|停止|取消|戒掉|戒了|拒绝|禁止|别用|别再|别喝|别吃"
+    r"|无需|无须|无意)"
+    r"|(?<![特区差个])别(?![人处])"
+    r"|(?<!毫)无(?![论线穷法聊])"
+    r"|不(?![同错管过仅论足幸凡停要会想能可喜])"
+    r"|没(?![错事问题关系])")
+_CN_NEG_STRIP_RE = re.compile(
+    r"不再|不会|不要|不想|不喜欢|不使用|不用|不能|不可|没有|没用|停止|取消"
+    r"|戒掉|戒了|拒绝|禁止|别用|别再|无需|无须")
 _NUMBER_RE = re.compile(r"\d+(?:\.\d+)?")
 
 
@@ -196,8 +228,9 @@ def _stem(word: str) -> str:
 
 def _subject_tokens(text: str) -> set[str]:
     tokens: set[str] = set()
-    for match in re.finditer(r"[a-zA-Z][a-zA-Z0-9_\-']+|[\u4e00-\u9fff]+",
-                             (text or "").lower()):
+    cleaned = _CN_NEG_STRIP_RE.sub("", (text or "").lower())
+    for match in re.finditer(r"[a-zA-Z][a-zA-Z0-9_\-']*|[\u4e00-\u9fff]+",
+                             cleaned):
         word = match.group()
         if word[0] >= "\u4e00":
             if len(word) == 1:
@@ -205,7 +238,7 @@ def _subject_tokens(text: str) -> set[str]:
             else:
                 tokens.update(word[i:i + 2] for i in range(len(word) - 1))
         else:
-            stemmed = _stem(word.strip("'"))
+            stemmed = _stem(word.strip("'")) if len(word) > 1 else word
             if stemmed not in _STOPWORDS and word not in _NEGATIONS_EN:
                 tokens.add(stemmed)
     return tokens
@@ -217,12 +250,15 @@ def _has_negation(text: str) -> bool:
         return True
     if "no longer" in lowered:
         return True
-    return any(marker in lowered for marker in _NEGATIONS_CN)
+    return bool(_CN_NEG_RE.search(lowered))
 
 
-def _numbers(text: str) -> set[str]:
-    return {n.rstrip("0").rstrip(".") if "." in n else n
-            for n in _NUMBER_RE.findall(text or "")}
+def _numbers(text: str) -> tuple[str, ...]:
+    """Ordered numeric sequence (10->5 differs from 5->10), with
+    thousands separators normalised (1,000 is one number)."""
+    cleaned = re.sub(r"(?<=\d),(?=\d{3}(?!\d))", "", text or "")
+    return tuple(n.rstrip("0").rstrip(".") if "." in n else n.lstrip("0") or "0"
+                 for n in _NUMBER_RE.findall(cleaned))
 
 
 def fact_conflict_reason(new_text: str, old_text: str) -> str | None:
@@ -247,7 +283,7 @@ def fact_conflict_reason(new_text: str, old_text: str) -> str | None:
     new_numbers, old_numbers = _numbers(new_text), _numbers(old_text)
     if new_numbers and old_numbers and new_numbers != old_numbers:
         return (f"numeric change on shared subject "
-                f"({', '.join(sorted(old_numbers))} -> "
-                f"{', '.join(sorted(new_numbers))}): "
+                f"({', '.join(old_numbers)} -> "
+                f"{', '.join(new_numbers)}): "
                 + ", ".join(sorted(shared)[:4]))
     return None

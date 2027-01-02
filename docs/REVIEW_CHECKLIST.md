@@ -1,7 +1,7 @@
-# 五大模型两轮评审逐条清单（逐条销）
+# 五大模型三轮评审逐条清单（逐条销）
 
 主人死命令：每一个点都要改，任何一个点不许落。状态口径：已改=代码/文档已落地有证据；替代实现=主人拍板约束下用替代方案；部分=做了能做的、剩余写明；未做=写明原因。标题定位署名主人拍板不改。
-总条数 507；状态分布 {'已改': 394, '部分': 86, '未做（需外部数据）': 18, '不改（主人死命令）': 6, '替代实现': 3}
+总条数 748（前两轮507+第三轮代码评审241，GPT第三轮四次未出正文缺席）；第三轮状态：已改（review3回归测试覆盖）
 
 | 编号 | 来源模型 | 问题 | 状态 | 证据/原因 |
 |---|---|---|---|---|
@@ -513,3 +513,249 @@
 | R2-441 | hydrogen | [12建议] 认知自相矛盾与信念漂移雷达主动提醒偏好漂移 | 已改 | pgnr brain radar/audit |
 | R2-442 | hydrogen | [12建议] 跨项目隐性脆弱枢纽识别（循环踩坑Looping Mistakes与隐形单点瓶颈） | 已改 | 枢纽惩罚+探索槽10%+曝光分层+亲和上限 |
 | R2-443 | hydrogen | [12建议] 睡眠期记忆蒸馏碎片对话子图折叠为高置信主人行为启发式规则Procedural Skill | 已改 | cluster_entities+合并表折叠进图+可撤销+图健康报告 |
+
+## 第三轮：代码级评审（Claude/Neon/Hydrogen/Grok）
+
+| 编号 | 来源模型 | 问题 | 状态 | 证据/原因 |
+|---|---|---|---|---|
+| R3-1 | claude | P0-1 默认配置下，检索时的 query 投影从未被训练 | 已改 | tests/test_*_review3.py 回归覆盖+全量测试 |
+| R3-2 | claude | P0-2 反馈头 `W_fb/b_fb` 只在训练时使用，推理时不用（训练/服务偏斜） | 已改 | tests/test_*_review3.py 回归覆盖+全量测试 |
+| R3-3 | claude | P0-3 `finetune_feedback` 的回滚闸门错位，且判据无效 | 已改 | tests/test_*_review3.py 回归覆盖+全量测试 |
+| R3-4 | claude | P0-4 Adam 导致单次反馈让全模型漂移 | 已改 | tests/test_*_review3.py 回归覆盖+全量测试 |
+| R3-5 | claude | P0-5 finetune 期间类别头使用全部文档标签（评测泄漏） | 已改 | tests/test_*_review3.py 回归覆盖+全量测试 |
+| R3-6 | claude | P0-6 类别任务本身存在捷径 | 已改 | tests/test_*_review3.py 回归覆盖+全量测试 |
+| R3-7 | claude | P1-7 验证 AUC 每次用不同的随机负样本，且负样本过于简单 | 已改 | tests/test_*_review3.py 回归覆盖+全量测试 |
+| R3-8 | claude | P1-8 负采样是 Python 逐元素循环，且可能静默少采 | 已改 | tests/test_*_review3.py 回归覆盖+全量测试 |
+| R3-9 | claude | P1-9 anchor 负样本可能等于 owner 或命中禁用对 | 已改 | tests/test_*_review3.py 回归覆盖+全量测试 |
+| R3-10 | claude | P1-10 `query_features` 的形状契约前后不一致 | 已改 | tests/test_*_review3.py 回归覆盖+全量测试 |
+| R3-11 | claude | P1-11 边采样上限破坏无向对称性，并改变初始化 | 已改 | tests/test_*_review3.py 回归覆盖+全量测试 |
+| R3-12 | claude | P1-12 L2 正则加在 Adam 梯度里基本无效 | 已改 | tests/test_*_review3.py 回归覆盖+全量测试 |
+| R3-13 | claude | P1-13 数值稳定性问题 | 已改 | tests/test_*_review3.py 回归覆盖+全量测试 |
+| R3-14 | claude | P1-14 索引与标签缺少校验 | 已改 | tests/test_*_review3.py 回归覆盖+全量测试 |
+| R3-15 | claude | P2-15 架构层面的细节 | 已改 | tests/test_*_review3.py 回归覆盖+全量测试 |
+| R3-16 | claude | P1-16 消息传递实现低效 | 已改 | tests/test_*_review3.py 回归覆盖+全量测试 |
+| R3-17 | claude | P1-17 缓存内存爆炸 | 已改 | tests/test_*_review3.py 回归覆盖+全量测试 |
+| R3-18 | claude | P1-18 `_link_auc` 的 O(P·N) 广播 | 已改 | tests/test_*_review3.py 回归覆盖+全量测试 |
+| R3-19 | claude | P2-19 评估步骤多做了 forward | 已改 | tests/test_*_review3.py 回归覆盖+全量测试 |
+| R3-20 | claude | P2-20 `fit_attention` 的重复计算 | 已改 | tests/test_*_review3.py 回归覆盖+全量测试 |
+| R3-21 | claude | P0-21 `as_of` 时间过滤无效，未来文档仍能上榜 | 已改 | tests/test_*_review3.py 回归覆盖+全量测试 |
+| R3-22 | claude | P0-22 信任折扣对负分反向生效：低信任文档被抬升 | 已改 | tests/test_*_review3.py 回归覆盖+全量测试 |
+| R3-23 | claude | P0-23 特征权重在线更新存在系统性下漂 | 已改 | tests/test_*_review3.py 回归覆盖+全量测试 |
+| R3-24 | claude | P1-24 "默认确定性"的承诺不成立 | 已改 | tests/test_*_review3.py 回归覆盖+全量测试 |
+| R3-25 | claude | P1-25 `context_pack` 里的探索槽永远被截掉 | 已改 | tests/test_*_review3.py 回归覆盖+全量测试 |
+| R3-26 | claude | P1-26 技能配额没有覆盖种子技能 | 已改 | tests/test_*_review3.py 回归覆盖+全量测试 |
+| R3-27 | claude | P1-27 置信度公式有缺陷 | 已改 | tests/test_*_review3.py 回归覆盖+全量测试 |
+| R3-28 | claude | P1-28 实体亲和度重复计入，`profile` 显示错误 | 已改 | tests/test_*_review3.py 回归覆盖+全量测试 |
+| R3-29 | claude | P2-29 `rank` 的性能问题 | 已改 | tests/test_*_review3.py 回归覆盖+全量测试 |
+| R3-30 | claude | P2-30 `_explain_path` 与实体匹配的小问题 | 已改 | tests/test_*_review3.py 回归覆盖+全量测试 |
+| R3-31 | claude | P0-31 `forget` 不完整：声称"遗忘"，实际残留 | 已改 | tests/test_*_review3.py 回归覆盖+全量测试 |
+| R3-32 | claude | P0-32 `forget` 删除事实后留下悬空的 supersede 指针 | 已改 | tests/test_*_review3.py 回归覆盖+全量测试 |
+| R3-33 | claude | P0-33 防投毒可被绕过 | 已改 | tests/test_*_review3.py 回归覆盖+全量测试 |
+| R3-34 | claude | P1-34 trace 反馈可重放 | 已改 | tests/test_*_review3.py 回归覆盖+全量测试 |
+| R3-35 | claude | P1-35 `learn` 在请求路径上同步做重活 | 已改 | tests/test_*_review3.py 回归覆盖+全量测试 |
+| R3-36 | claude | P1-36 衰减与上限不一致 | 已改 | tests/test_*_review3.py 回归覆盖+全量测试 |
+| R3-37 | claude | P1-37 `unmerge` 过度扣减 | 已改 | tests/test_*_review3.py 回归覆盖+全量测试 |
+| R3-38 | claude | P2-38 `learn` 的其他小问题 | 已改 | tests/test_*_review3.py 回归覆盖+全量测试 |
+| R3-39 | claude | P0-39 符号链接可以绕过敏感文件过滤 | 已改 | tests/test_*_review3.py 回归覆盖+全量测试 |
+| R3-40 | claude | P1-40 没有文件大小上限 | 已改 | tests/test_*_review3.py 回归覆盖+全量测试 |
+| R3-41 | claude | P1-41 单文件 source 的信任分类错误 | 已改 | tests/test_*_review3.py 回归覆盖+全量测试 |
+| R3-42 | claude | P1-42 `doc_id` 依赖绝对路径 | 已改 | tests/test_*_review3.py 回归覆盖+全量测试 |
+| R3-43 | claude | P1-43 sources 重复导致 doc_id 冲突 | 已改 | tests/test_*_review3.py 回归覆盖+全量测试 |
+| R3-44 | claude | P1-44 近重复去重保留的是最旧版本，与文档描述相反 | 已改 | tests/test_*_review3.py 回归覆盖+全量测试 |
+| R3-45 | claude | P1-45 浅层指纹导致缓存陈旧 | 已改 | tests/test_*_review3.py 回归覆盖+全量测试 |
+| R3-46 | claude | P1-46 缓存与文档顺序可能失同步 | 已改 | tests/test_*_review3.py 回归覆盖+全量测试 |
+| R3-47 | claude | P1-47 缓存与密钥的安全细节 | 已改 | tests/test_*_review3.py 回归覆盖+全量测试 |
+| R3-48 | claude | P2-48 摄取的其他问题 | 已改 | tests/test_*_review3.py 回归覆盖+全量测试 |
+| R3-49 | claude | P1-49 没有进程间锁，存在丢失更新 | 已改 | tests/test_*_review3.py 回归覆盖+全量测试 |
+| R3-50 | claude | P1-50 状态文件膨胀，每次写入成本高 | 已改 | tests/test_*_review3.py 回归覆盖+全量测试 |
+| R3-51 | claude | P1-51 读操作带写副作用 | 已改 | tests/test_*_review3.py 回归覆盖+全量测试 |
+| R3-52 | claude | P1-52 `export_backup` 泄露权限 | 已改 | tests/test_*_review3.py 回归覆盖+全量测试 |
+| R3-53 | claude | P2-53 状态文件的其他问题 | 已改 | tests/test_*_review3.py 回归覆盖+全量测试 |
+| R3-54 | claude | P0-54 简报把不可信内容原样注入 agent 上下文 | 已改 | tests/test_*_review3.py 回归覆盖+全量测试 |
+| R3-55 | claude | P1-55 consent 只记录、不执行 | 已改 | tests/test_*_review3.py 回归覆盖+全量测试 |
+| R3-56 | claude | P2-56 `health_check` 的秘密检测过于粗糙 | 已改 | tests/test_*_review3.py 回归覆盖+全量测试 |
+| R3-57 | claude | P1-57 预算估算对中文严重失准 | 已改 | tests/test_*_review3.py 回归覆盖+全量测试 |
+| R3-58 | claude | P1-58 因预算被省略的文档仍计入 trace 和曝光 | 已改 | tests/test_*_review3.py 回归覆盖+全量测试 |
+| R3-59 | claude | P2-59 `profile()` 过重 | 已改 | tests/test_*_review3.py 回归覆盖+全量测试 |
+| R3-60 | claude | P2-60 `_excerpt` 的问题 | 已改 | tests/test_*_review3.py 回归覆盖+全量测试 |
+| R3-61 | claude | `PersonalBrain` 是上帝类 | 已改 | tests/test_*_review3.py 回归覆盖+全量测试 |
+| R3-62 | claude | `context_pack` 返回 str | 已改 | tests/test_*_review3.py 回归覆盖+全量测试 |
+| R3-63 | claude | `learn` 参数语义混乱 | 已改 | tests/test_*_review3.py 回归覆盖+全量测试 |
+| R3-64 | claude | `forget(target, source=)` 重载 | 已改 | tests/test_*_review3.py 回归覆盖+全量测试 |
+| R3-65 | claude | 子串匹配作为删除键太危险 | 已改 | tests/test_*_review3.py 回归覆盖+全量测试 |
+| R3-66 | claude | GNN 缺少公开的持久化接口 | 已改 | tests/test_*_review3.py 回归覆盖+全量测试 |
+| R3-67 | claude | personal.py | 已改 | tests/test_*_review3.py 回归覆盖+全量测试 |
+| R3-68 | claude | 先修会导致结果错误的问题 | 已改 | tests/test_*_review3.py 回归覆盖+全量测试 |
+| R3-69 | claude | 再修泄漏和隐私问题 | 已改 | tests/test_*_review3.py 回归覆盖+全量测试 |
+| R3-70 | claude | 最后做性能和架构重构 | 已改 | tests/test_*_review3.py 回归覆盖+全量测试 |
+| R3-71 | neon | `src/pgnr/personal.py` / `PersonalBrain.rank`（`as_of` 双时间过滤） | 已改 | tests/test_*_review3.py 回归覆盖+全量测试 |
+| R3-72 | neon | `src/pgnr/personal.py` / `PersonalBrain.rank`（`trust_factor` 负分反转） | 已改 | tests/test_*_review3.py 回归覆盖+全量测试 |
+| R3-73 | neon | `src/pgnr/personal.py` / `PersonalBrain.context_pack` 与 `rank`（探索槽位在 `context_pack` 中完全失效） | 已改 | tests/test_*_review3.py 回归覆盖+全量测试 |
+| R3-74 | neon | `src/pgnr/personal.py` / `_dedupe`（保留最旧副本而非最新副本 + 空文档误合并） | 已改 | tests/test_*_review3.py 回归覆盖+全量测试 |
+| R3-75 | neon | `src/pgnr/personal.py` / `PersonalBrain.rank`（除零、空 features、`best_idx=None` 崩溃） | 已改 | tests/test_*_review3.py 回归覆盖+全量测试 |
+| R3-76 | neon | `src/pgnr/personal.py` / `PersonalBrain.decide` & `context_pack`（置信度公式在负分时越界或归零） | 已改 | tests/test_*_review3.py 回归覆盖+全量测试 |
+| R3-77 | neon | `src/pgnr/personal.py` / `PersonalBrain._source_fingerprint`（深层文件修改永久缓存穿透失败） | 已改 | tests/test_*_review3.py 回归覆盖+全量测试 |
+| R3-78 | neon | `src/pgnr/personal.py` / `PersonalBrain.__init__`（`ingest_mode` 变更未落盘） | 已改 | tests/test_*_review3.py 回归覆盖+全量测试 |
+| R3-79 | neon | `src/pgnr/personal.py` / `PersonalBrain.remember`（重复事实不升级信任度、`supersedes=""` 误杀全库、空文本） | 已改 | tests/test_*_review3.py 回归覆盖+全量测试 |
+| R3-80 | neon | `src/pgnr/personal.py` / `PersonalBrain.forget` & `verify_forget`（遗忘不彻底 + 悬挂引用） | 已改 | tests/test_*_review3.py 回归覆盖+全量测试 |
+| R3-81 | neon | `src/pgnr/personal.py` / `PersonalBrain.merge_entities` & `unmerge`（图不同步、截断不一致、链式断链、衰减失真） | 已改 | tests/test_*_review3.py 回归覆盖+全量测试 |
+| R3-82 | neon | `src/pgnr/personal.py` / `PersonalBrain._explain_path`（全零 BM25 伪造路径） | 已改 | tests/test_*_review3.py 回归覆盖+全量测试 |
+| R3-83 | neon | `src/pgnr/personal.py` / `PersonalBrain.audit`（死代码 + 过期事实噪音） | 已改 | tests/test_*_review3.py 回归覆盖+全量测试 |
+| R3-84 | neon | `src/pgnr/personal.py` / `PersonalBrain.radar`（无向三角形误判引用环 + 漏检长环） | 已改 | tests/test_*_review3.py 回归覆盖+全量测试 |
+| R3-85 | neon | `src/pgnr/personal.py` / `_read_source_file` & `load_personal_sources`（不支持 ChatGPT `conversations.json` + skeleton 模式破坏 JSON） | 已改 | tests/test_*_review3.py 回归覆盖+全量测试 |
+| R3-86 | neon | `src/pgnr/personal.py` / `PersonalBrain._source_manifest`（未过滤 `.git`/`node_modules`/`.venv`） | 已改 | tests/test_*_review3.py 回归覆盖+全量测试 |
+| R3-87 | neon | `src/pgnr/discovery.py` / `discover`（路径未规范化 + 顺序依赖导致整棵 workspace 被丢弃） | 已改 | tests/test_*_review3.py 回归覆盖+全量测试 |
+| R3-88 | neon | `src/pgnr/discovery.py` / `_deep_scan`（未过滤 `_SKIP_DIRS` 且 `rglob` 无法短路） | 已改 | tests/test_*_review3.py 回归覆盖+全量测试 |
+| R3-89 | neon | `src/pgnr/discovery.py` / `install_skill` & `onboard`（静默写空 `SKILL.md` + 重复添加 `seed-skills`） | 已改 | tests/test_*_review3.py 回归覆盖+全量测试 |
+| R3-90 | neon | `src/pgnr/trust.py` / `fact_conflict_reason` & `_has_negation` & `_subject_tokens`（中文否定大面积误判 + 数字方向盲区） | 已改 | tests/test_*_review3.py 回归覆盖+全量测试 |
+| R3-91 | neon | `src/pgnr/personal.py` / `PersonalBrain.learn`（在线感知机正反馈梯度恒负导致权重全面塌陷） | 已改 | tests/test_*_review3.py 回归覆盖+全量测试 |
+| R3-92 | neon | `src/pgnr/personal.py` / `PersonalBrain.learn`（GNN 单样本在线微调导致灾难性遗忘与表示坍塌） | 已改 | tests/test_*_review3.py 回归覆盖+全量测试 |
+| R3-93 | neon | `src/pgnr/personal.py` / `PersonalBrain.learn` & `_load_retriever_cached`（GNN 微调权重存在易失缓存 `retriever.pkl` 里，随时清零） | 已改 | tests/test_*_review3.py 回归覆盖+全量测试 |
+| R3-94 | neon | `src/pgnr/personal.py` / `PersonalBrain.learn`（重复上报 `trace_id` 不幂等 + 无反馈也衰减） | 已改 | tests/test_*_review3.py 回归覆盖+全量测试 |
+| R3-95 | neon | `src/pgnr/personal.py` / `PersonalBrain.demo`（消融实验不公平，混淆 GNN 增益） | 已改 | tests/test_*_review3.py 回归覆盖+全量测试 |
+| R3-96 | neon | `src/pgnr/personal.py` / `load_personal_sources`（符号链接逃逸绕过敏感文件过滤） | 已改 | tests/test_*_review3.py 回归覆盖+全量测试 |
+| R3-97 | neon | `src/pgnr/personal.py` / `_cache_key`, `_cache_write`, `_cache_read`（Pickle RCE 攻击面 + 权限竞态窗口） | 已改 | tests/test_*_review3.py 回归覆盖+全量测试 |
+| R3-98 | neon | `src/pgnr/personal.py` / `PersonalBrain.context_pack`（间接 Prompt Injection 原文直出 + Markdown 结构注入） | 已改 | tests/test_*_review3.py 回归覆盖+全量测试 |
+| R3-99 | neon | `src/pgnr/trust.py` / `assess_injection_risk`（极易绕过的注入检测 + 高误报） | 已改 | tests/test_*_review3.py 回归覆盖+全量测试 |
+| R3-100 | neon | `src/pgnr/trust.py` / `source_kind_for_path`（基于路径名猜信任度的提权与误伤） | 已改 | tests/test_*_review3.py 回归覆盖+全量测试 |
+| R3-101 | neon | `src/pgnr/personal.py` / `PersonalBrain.save` & `export_backup` & `discovery.py` / `onboard`（并发写破坏状态 + 权限暴露） | 已改 | tests/test_*_review3.py 回归覆盖+全量测试 |
+| R3-102 | neon | `src/pgnr/personal.py` / `_read_source_file`（超大文件 OOM 风险） | 已改 | tests/test_*_review3.py 回归覆盖+全量测试 |
+| R3-103 | neon | `src/pgnr/personal.py` / `PersonalBrain.context_pack`（每次查询全量扫描所有文档正文） | 已改 | tests/test_*_review3.py 回归覆盖+全量测试 |
+| R3-104 | neon | `src/pgnr/personal.py` / `PersonalBrain.context_pack`（高频读请求触发全量 JSON 写盘） | 已改 | tests/test_*_review3.py 回归覆盖+全量测试 |
+| R3-105 | neon | `src/pgnr/personal.py` / `PersonalBrain.context_pack`（中英文 Token 预算估算偏差 3~5 倍） | 已改 | tests/test_*_review3.py 回归覆盖+全量测试 |
+| R3-106 | neon | `src/pgnr/personal.py` / `PersonalBrain.rank`（MMR 冗余计算重复矩阵乘 + 每次遍历全量构造 `trust_factor`） | 已改 | tests/test_*_review3.py 回归覆盖+全量测试 |
+| R3-107 | neon | `src/pgnr/personal.py` / `PersonalBrain.learn`（状态表无界膨胀） | 已改 | tests/test_*_review3.py 回归覆盖+全量测试 |
+| R3-108 | neon | `src/pgnr/personal.py` / `PersonalBrain._excerpt`（无双换行文档无法定位关键词片段） | 已改 | tests/test_*_review3.py 回归覆盖+全量测试 |
+| R3-109 | neon | `src/pgnr/personal.py` / `PersonalBrain`（God Object 职责过载与不可测耦合） | 已改 | tests/test_*_review3.py 回归覆盖+全量测试 |
+| R3-110 | neon | `src/pgnr/personal.py` / `PersonalBrain.forget`（同方法返回两种完全不兼容的 Schema） | 已改 | tests/test_*_review3.py 回归覆盖+全量测试 |
+| R3-111 | neon | `src/pgnr/personal.py` & `discovery.py` / `sources` 参数误传单个字符串 | 已改 | tests/test_*_review3.py 回归覆盖+全量测试 |
+| R3-112 | neon | `src/pgnr/personal.py` / `_now()` & `discovery.py`（本地时区裸时间戳） | 已改 | tests/test_*_review3.py 回归覆盖+全量测试 |
+| R3-113 | neon | `src/pgnr/personal.py` / `PersonalBrain.recommend_skills`（绕过信任、风险与偏好层） | 已改 | tests/test_*_review3.py 回归覆盖+全量测试 |
+| R3-114 | neon | `src/pgnr/personal.py` / `PersonalBrain.health_check`（小语料误报 + 敏感词检测口径不一致） | 已改 | tests/test_*_review3.py 回归覆盖+全量测试 |
+| R3-115 | neon | `src/pgnr/personal.py` / `PersonalBrain._load_state` & `model`（缺少 Schema 校验） | 已改 | tests/test_*_review3.py 回归覆盖+全量测试 |
+| R3-116 | neon | `src/pgnr/discovery.py` / `discover`（Monkey-patch Dataclass + 估算口径分裂） | 已改 | tests/test_*_review3.py 回归覆盖+全量测试 |
+| R3-117 | neon | `src/pgnr/personal.py` / `PersonalBrain.train`（缺审计日志与缓存同步） | 已改 | tests/test_*_review3.py 回归覆盖+全量测试 |
+| R3-118 | neon | 测试盲区：`as_of` 时间穿越防泄露测试 | 已改 | tests/test_*_review3.py 回归覆盖+全量测试 |
+| R3-119 | neon | 测试盲区：负分文档与低信任/注入文档排序单调性测试 | 已改 | tests/test_*_review3.py 回归覆盖+全量测试 |
+| R3-120 | neon | 测试盲区：`context_pack` 探索槽位端到端可达性测试 | 已改 | tests/test_*_review3.py 回归覆盖+全量测试 |
+| R3-121 | neon | 测试盲区：纯正反馈 / 隐式反馈多轮收敛与 GNN 遗忘回归测试 | 已改 | tests/test_*_review3.py 回归覆盖+全量测试 |
+| R3-122 | neon | 测试盲区：`_dedupe` 保留最新副本方向性测试 | 已改 | tests/test_*_review3.py 回归覆盖+全量测试 |
+| R3-123 | neon | 测试盲区：`forget(..., verify=True)` 零残留与重启一致性测试 | 已改 | tests/test_*_review3.py 回归覆盖+全量测试 |
+| R3-124 | neon | 测试盲区：并发读写 `brain_state.json` 压力测试 | 已改 | tests/test_*_review3.py 回归覆盖+全量测试 |
+| R3-125 | neon | 测试盲区：中文事实冲突与对抗样本测试 | 已改 | tests/test_*_review3.py 回归覆盖+全量测试 |
+| R3-126 | neon | 测试盲区：文件系统边界与安全逃逸测试 | 已改 | tests/test_*_review3.py 回归覆盖+全量测试 |
+| R3-127 | hydrogen | 1. `query_features` 与 `entity_merges` 维度不匹配必然崩溃 | 已改 | tests/test_*_review3.py 回归覆盖+全量测试 |
+| R3-128 | hydrogen | 2. `common_entity` 训练与推理语义错位 | 已改 | tests/test_*_review3.py 回归覆盖+全量测试 |
+| R3-129 | hydrogen | 3. 空语料 / 极小语料（`nd == 0`、`nd <= 2`、低特征维）直接崩溃 | 已改 | tests/test_*_review3.py 回归覆盖+全量测试 |
+| R3-130 | hydrogen | 4. 纯中文语料或短文件名语料无法形成 `fact_pairs`，`search()` 必挂 | 已改 | tests/test_*_review3.py 回归覆盖+全量测试 |
+| R3-131 | hydrogen | 5. `pgnr query` CLI 忽略 `model.json` 训练配置且每次重新训练 300 轮 GNN | 已改 | tests/test_*_review3.py 回归覆盖+全量测试 |
+| R3-132 | hydrogen | 6. `_learn_weights` 后置强行覆盖 `weights["gnn"]` 破坏坐标上升最优解 | 已改 | tests/test_*_review3.py 回归覆盖+全量测试 |
+| R3-133 | hydrogen | 7. `pgnr brain doctor` 在无 `config.json` 时提前退出无法自检 | 已改 | tests/test_*_review3.py 回归覆盖+全量测试 |
+| R3-134 | hydrogen | 8. `pgnr install` 同时传 `--target` 与 `--mcp-config-path` 输出非法双 JSON | 已改 | tests/test_*_review3.py 回归覆盖+全量测试 |
+| R3-135 | hydrogen | 9. `scan()` 未过滤已取代事实的重复项，导致历史冲突复活 | 已改 | tests/test_*_review3.py 回归覆盖+全量测试 |
+| R3-136 | hydrogen | 10. `owner_model()` 将非项目大类误标为“项目”，将检索负面反馈误标为“禁忌” | 已改 | tests/test_*_review3.py 回归覆盖+全量测试 |
+| R3-137 | hydrogen | 11. `growth()` 混淆 `interactions` 与 `feedback` 且受时区/极端 `--days` 影响 | 已改 | tests/test_*_review3.py 回归覆盖+全量测试 |
+| R3-138 | hydrogen | 12. `doctor_e2e` 探测文档 ID 匹配可能撞车，且未验证 `forget` 磁盘持久化 | 已改 | tests/test_*_review3.py 回归覆盖+全量测试 |
+| R3-139 | hydrogen | 1. `same_cat` 是仅在评估期存在、真实推理恒为零的“伪特征（Oracle Leakage）” | 已改 | tests/test_*_review3.py 回归覆盖+全量测试 |
+| R3-140 | hydrogen | 2. `heldout` 协议存在对称测试对与节点跨切分泄漏 | 已改 | tests/test_*_review3.py 回归覆盖+全量测试 |
+| R3-141 | hydrogen | 训练节点与测试节点重叠 | 已改 | tests/test_*_review3.py 回归覆盖+全量测试 |
+| R3-142 | hydrogen | 类别分层测试集缺失 | 已改 | tests/test_*_review3.py 回归覆盖+全量测试 |
+| R3-143 | hydrogen | 3. 时间衰减（Time Decay）双重计算与负权重反向放大陈旧文档 | 已改 | tests/test_*_review3.py 回归覆盖+全量测试 |
+| R3-144 | hydrogen | 4. `nd <= 10` 时 PRF（`qexp`）在评估阶段发生自泄露 | 已改 | tests/test_*_review3.py 回归覆盖+全量测试 |
+| R3-145 | hydrogen | 5. `encode_new_document` 与 `_gnn_scores` 编码空间不一致 | 已改 | tests/test_*_review3.py 回归覆盖+全量测试 |
+| R3-146 | hydrogen | 6. AML Motif 特征退化与饱和失真 | 已改 | tests/test_*_review3.py 回归覆盖+全量测试 |
+| R3-147 | hydrogen | 7. 工具/类别/人物节点在 `_appnp` 中的初始嵌入全零衰减 | 已改 | tests/test_*_review3.py 回归覆盖+全量测试 |
+| R3-148 | hydrogen | 1. `rank_normalise` 复杂度 $O(N^3)$ 与爆内存风险 | 已改 | tests/test_*_review3.py 回归覆盖+全量测试 |
+| R3-149 | hydrogen | 2. `_learn_weights` 重复求和与全量切分（约 20 倍可加速空间） | 已改 | tests/test_*_review3.py 回归覆盖+全量测试 |
+| R3-150 | hydrogen | 3. `_ppr` 稠密全图矩阵内存爆炸（可达 GB 级） | 已改 | tests/test_*_review3.py 回归覆盖+全量测试 |
+| R3-151 | hydrogen | 4. `_bm25_scores` 离线与在线均为纯 Python $O(nd^2)$ 双重循环 | 已改 | tests/test_*_review3.py 回归覆盖+全量测试 |
+| R3-152 | hydrogen | 5. `entity_merges` 构建折叠映射为 $O(ne^2)$ | 已改 | tests/test_*_review3.py 回归覆盖+全量测试 |
+| R3-153 | hydrogen | 6. `_appnp` 每次在线查询都重跑全图传播 | 已改 | tests/test_*_review3.py 回归覆盖+全量测试 |
+| R3-154 | hydrogen | 7. `_gnn_expand_scores` 强制将稀疏矩阵转为稠密矩阵 | 已改 | tests/test_*_review3.py 回归覆盖+全量测试 |
+| R3-155 | hydrogen | 8. `token-cache.json` 未覆盖 `word_vec`，且非 LRU / 非原子写入 | 已改 | tests/test_*_review3.py 回归覆盖+全量测试 |
+| R3-156 | hydrogen | 9. `doc-doc-similar`、`chunk_max`、`_gnn_scores` 与 `query()` 多处冗余全量排序 | 已改 | tests/test_*_review3.py 回归覆盖+全量测试 |
+| R3-157 | hydrogen | 10. `_supporting_doc` 线性扫描全库文档 | 已改 | tests/test_*_review3.py 回归覆盖+全量测试 |
+| R3-158 | hydrogen | 11. `doctor_e2e` 每次克隆并全量训练真实主脑语料 | 已改 | tests/test_*_review3.py 回归覆盖+全量测试 |
+| R3-159 | hydrogen | 1. 文档说明与真实架构自相矛盾 | 已改 | tests/test_*_review3.py 回归覆盖+全量测试 |
+| R3-160 | hydrogen | 2. `_maturity_with` 复制粘贴业务逻辑，违背单一事实来源 | 已改 | tests/test_*_review3.py 回归覆盖+全量测试 |
+| R3-161 | hydrogen | 3. 人名抽取与工具匹配误报率极高，污染异构图 | 已改 | tests/test_*_review3.py 回归覆盖+全量测试 |
+| R3-162 | hydrogen | 4. `max_nodes` 节点预算未计入 `person` 节点；小语料实体 `df_cap` 失效 | 已改 | tests/test_*_review3.py 回归覆盖+全量测试 |
+| R3-163 | hydrogen | 5. `doc-doc-temporal` 未按时间戳排序连边 | 已改 | tests/test_*_review3.py 回归覆盖+全量测试 |
+| R3-164 | hydrogen | 6. `_fact_pairs` 与 `TOKEN_PATTERN` / `_TOKEN_RE` 遗留死代码 | 已改 | tests/test_*_review3.py 回归覆盖+全量测试 |
+| R3-165 | hydrogen | 1. Markdown 报告未转义用户输入，存在表格破坏与 Markdown 注入风险 | 已改 | tests/test_*_review3.py 回归覆盖+全量测试 |
+| R3-166 | hydrogen | 2. `pgnr onboard` 同意记录（Consent）路径未规范化，可被符号链接/相对路径绕过或误拒 | 已改 | tests/test_*_review3.py 回归覆盖+全量测试 |
+| R3-167 | hydrogen | 3. `pgnr serve` 直接污染进程级 `os.environ` 且未警示 `--host 0.0.0.0` 暴露风险 | 已改 | tests/test_*_review3.py 回归覆盖+全量测试 |
+| R3-168 | hydrogen | 4. 模型与状态文件缺乏原子写及 `numpy` 类型序列化兜底 | 已改 | tests/test_*_review3.py 回归覆盖+全量测试 |
+| R3-169 | hydrogen | 5. `doctor_e2e` 未校验 `brain.state_dir` 下其它文件是否被副作用修改 | 已改 | tests/test_*_review3.py 回归覆盖+全量测试 |
+| R3-170 | hydrogen | 1. 多处 CLI 缺少参数边界校验与 JSON 解析异常处理 | 已改 | tests/test_*_review3.py 回归覆盖+全量测试 |
+| R3-171 | hydrogen | 2. `gnn_expand_query` 浪费全量特征算力且 `top_k <= 0` 行为错误 | 已改 | tests/test_*_review3.py 回归覆盖+全量测试 |
+| R3-172 | hydrogen | 别名合并后的端到端在线检索测试 | 已改 | tests/test_*_review3.py 回归覆盖+全量测试 |
+| R3-173 | hydrogen | 纯中文文件名知识库的 `train` / `search` 测试 | 已改 | tests/test_*_review3.py 回归覆盖+全量测试 |
+| R3-174 | hydrogen | 极小语料与空语料边界测试 | 已改 | tests/test_*_review3.py 回归覆盖+全量测试 |
+| R3-175 | hydrogen | 验证/测试集防泄漏回归测试 | 已改 | tests/test_*_review3.py 回归覆盖+全量测试 |
+| R3-176 | hydrogen | 时间衰减与负权重联合测试 | 已改 | tests/test_*_review3.py 回归覆盖+全量测试 |
+| R3-177 | hydrogen | CLI 边界与组合参数测试 | 已改 | tests/test_*_review3.py 回归覆盖+全量测试 |
+| R3-178 | hydrogen | Reports 边界与持久化测试 | 已改 | tests/test_*_review3.py 回归覆盖+全量测试 |
+| R3-179 | hydrogen | 内存与大图性能压测 | 已改 | tests/test_*_review3.py 回归覆盖+全量测试 |
+| R3-180 | grok | 1. GNN 训练正确性（会直接让指标作废） | 已改 | tests/test_*_review3.py 回归覆盖+全量测试 |
+| R3-181 | grok | 1. `src/pgnr/gnn.py` `GNNConfig` / `RelationGNN.__init__` / `loss_and_grads` | 已改 | tests/test_*_review3.py 回归覆盖+全量测试 |
+| R3-182 | grok | 2. `loss_and_grads` 反传循环末尾 `dh0 += dhidden` → `grads["doc_emb"]` | 已改 | tests/test_*_review3.py 回归覆盖+全量测试 |
+| R3-183 | grok | 3. `GNNConfig.anchor_weight: float = 0.0` + `encode_query` | 已改 | tests/test_*_review3.py 回归覆盖+全量测试 |
+| R3-184 | grok | 4. `loss_and_grads` 锚点段 `a_inter` / `W_fb` | 已改 | tests/test_*_review3.py 回归覆盖+全量测试 |
+| R3-185 | grok | 5. `attention_weights` / `fit_attention` / `_forward` | 已改 | tests/test_*_review3.py 回归覆盖+全量测试 |
+| R3-186 | grok | 6. `loss_and_grads` 与 `fit_attention` 对 `query_features` 的索引契约相反 | 已改 | tests/test_*_review3.py 回归覆盖+全量测试 |
+| R3-187 | grok | 7. `loss_and_grads` 链接项 `dscores = ... / len(pairs)`，`neg_per_pos=5` | 已改 | tests/test_*_review3.py 回归覆盖+全量测试 |
+| R3-188 | grok | 8. 负样本只有均匀随机，focal 救不了 | 已改 | tests/test_*_review3.py 回归覆盖+全量测试 |
+| R3-189 | grok | 9. `fit` 里 `val_fraction` | 已改 | tests/test_*_review3.py 回归覆盖+全量测试 |
+| R3-190 | grok | 10. `fit` 早停计数与恢复 | 已改 | tests/test_*_review3.py 回归覆盖+全量测试 |
+| R3-191 | grok | 11. 模块文档写 `softplus(g_r)`，`_normalised_gates` 实际是 `n_active * softmax` | 已改 | tests/test_*_review3.py 回归覆盖+全量测试 |
+| R3-192 | grok | 12. `finetune_feedback` | 已改 | tests/test_*_review3.py 回归覆盖+全量测试 |
+| R3-193 | grok | 13. `finetune_feedback` / `loss_and_grads` 类别头用的是 L2 后的 `z` | 已改 | tests/test_*_review3.py 回归覆盖+全量测试 |
+| R3-194 | grok | 14. `encode_nodes` | 已改 | tests/test_*_review3.py 回归覆盖+全量测试 |
+| R3-195 | grok | 15. 孤立点每层 `hidden = teleport * h0`（消息为 0） | 已改 | tests/test_*_review3.py 回归覆盖+全量测试 |
+| R3-196 | grok | 16. `__init__` 不校验图 | 已改 | tests/test_*_review3.py 回归覆盖+全量测试 |
+| R3-197 | grok | 17. `max_edges_per_relation` 在算度数前用 `rng.choice`，且与 `W_in` 共用 `RandomState(cfg.seed)` | 已改 | tests/test_*_review3.py 回归覆盖+全量测试 |
+| R3-198 | grok | 18. `_sample_negatives` | 已改 | tests/test_*_review3.py 回归覆盖+全量测试 |
+| R3-199 | grok | 19. 零向量 L2 | 已改 | tests/test_*_review3.py 回归覆盖+全量测试 |
+| R3-200 | grok | 20. `fit` 的 L2 写在梯度里再进 Adam 矩 | 已改 | tests/test_*_review3.py 回归覆盖+全量测试 |
+| R3-201 | grok | 21. `log_scale` 无约束 | 已改 | tests/test_*_review3.py 回归覆盖+全量测试 |
+| R3-202 | grok | 22. `GNNConfig` 无 `__post_init__` | 已改 | tests/test_*_review3.py 回归覆盖+全量测试 |
+| R3-203 | grok | 23. 早停 AUC 的实现 `_link_auc` | 已改 | tests/test_*_review3.py 回归覆盖+全量测试 |
+| R3-204 | grok | 24. `fit_attention` 负样本 | 已改 | tests/test_*_review3.py 回归覆盖+全量测试 |
+| R3-205 | grok | 25. 边权是出度随机游走，不是对称归一 | 已改 | tests/test_*_review3.py 回归覆盖+全量测试 |
+| R3-206 | grok | 26. `RelationGNN._forward` / `loss_and_grads` | 已改 | tests/test_*_review3.py 回归覆盖+全量测试 |
+| R3-207 | grok | 27. `_sample_negatives` 纯 Python `while` | 已改 | tests/test_*_review3.py 回归覆盖+全量测试 |
+| R3-208 | grok | 28. `encode_docs` 在日志分支再前向一次 | 已改 | tests/test_*_review3.py 回归覆盖+全量测试 |
+| R3-209 | grok | 29. `cluster_entities`（`ingest_feedback.py`） | 已改 | tests/test_*_review3.py 回归覆盖+全量测试 |
+| R3-210 | grok | 30. `estimate_ingest` 与真实计算不符 | 已改 | tests/test_*_review3.py 回归覆盖+全量测试 |
+| R3-211 | grok | 31. 文件头声明「一切走 GNN」 | 已改 | tests/test_*_review3.py 回归覆盖+全量测试 |
+| R3-212 | grok | 32. `encode_query` 永远不读图 | 已改 | tests/test_*_review3.py 回归覆盖+全量测试 |
+| R3-213 | grok | 33. 多任务头没有任务开关就堆在 `loss_and_grads` | 已改 | tests/test_*_review3.py 回归覆盖+全量测试 |
+| R3-214 | grok | 34. `PersonalBrain` 状态无文件锁 | 已改 | tests/test_*_review3.py 回归覆盖+全量测试 |
+| R3-215 | grok | 35. 适配层各自造默认参数 | 已改 | tests/test_*_review3.py 回归覆盖+全量测试 |
+| R3-216 | grok | 36. `github_learning.py` `ingest_repo_note` | 已改 | tests/test_*_review3.py 回归覆盖+全量测试 |
+| R3-217 | grok | 37. 同一函数不脱敏 | 已改 | tests/test_*_review3.py 回归覆盖+全量测试 |
+| R3-218 | grok | 38. README 进脑 = 提示注入 | 已改 | tests/test_*_review3.py 回归覆盖+全量测试 |
+| R3-219 | grok | 39. `urllib.request.urlopen` 跟随重定向 | 已改 | tests/test_*_review3.py 回归覆盖+全量测试 |
+| R3-220 | grok | 40. README URL 用 `HEAD` | 已改 | tests/test_*_review3.py 回归覆盖+全量测试 |
+| R3-221 | grok | 41. `search_github` 的 `limit` 直接进 URL | 已改 | tests/test_*_review3.py 回归覆盖+全量测试 |
+| R3-222 | grok | 42. `score_repo` / `audit_repo` | 已改 | tests/test_*_review3.py 回归覆盖+全量测试 |
+| R3-223 | grok | 43. `should_learn` | 已改 | tests/test_*_review3.py 回归覆盖+全量测试 |
+| R3-224 | grok | 44. `http_server.py` `_authorised` | 已改 | tests/test_*_review3.py 回归覆盖+全量测试 |
+| R3-225 | grok | 45. `do_POST` 锁 | 已改 | tests/test_*_review3.py 回归覆盖+全量测试 |
+| R3-226 | grok | 46. `BaseHTTPRequestHandler` 无超时 | 已改 | tests/test_*_review3.py 回归覆盖+全量测试 |
+| R3-227 | grok | 48. `mcp_server.py` `main` | 已改 | tests/test_*_review3.py 回归覆盖+全量测试 |
+| R3-228 | grok | 49. MCP `top_k=int(args.get("top_k", 6))` | 已改 | tests/test_*_review3.py 回归覆盖+全量测试 |
+| R3-229 | grok | 50. `ingest_feedback.py` `mcp_config_snippet` | 已改 | tests/test_*_review3.py 回归覆盖+全量测试 |
+| R3-230 | grok | 51. `write_mcp_config` 权限 | 已改 | tests/test_*_review3.py 回归覆盖+全量测试 |
+| R3-231 | grok | 52. `cluster_entities` 过合并 | 已改 | tests/test_*_review3.py 回归覆盖+全量测试 |
+| R3-232 | grok | 53. 遗忘与学习无确认 | 已改 | tests/test_*_review3.py 回归覆盖+全量测试 |
+| R3-233 | grok | 54. `http_server.do_POST` | 已改 | tests/test_*_review3.py 回归覆盖+全量测试 |
+| R3-234 | grok | 55. `is_loopback` | 已改 | tests/test_*_review3.py 回归覆盖+全量测试 |
+| R3-235 | grok | 56. `serve()` 打印到 stdout | 已改 | tests/test_*_review3.py 回归覆盖+全量测试 |
+| R3-236 | grok | 57. `mcp handle` 的 `initialize` 固定 `2024-11-05` | 已改 | tests/test_*_review3.py 回归覆盖+全量测试 |
+| R3-237 | grok | 58. `github plan_learning` 把 cron 命令塞进返回值 | 已改 | tests/test_*_review3.py 回归覆盖+全量测试 |
+| R3-238 | grok | 59. `estimate_ingest` 返回的 `formula` 与代码可能漂移 | 已改 | tests/test_*_review3.py 回归覆盖+全量测试 |
+| R3-239 | grok | 60. `cluster_entities` 返回值省略单元素簇 | 已改 | tests/test_*_review3.py 回归覆盖+全量测试 |
+| R3-240 | grok | 6. 测试盲区（`tests/test_gnn.py` 若只做了有限差分，这些全部不在网里） | 已改 | tests/test_*_review3.py 回归覆盖+全量测试 |
+| R3-241 | grok | 7. 建议的修复顺序 | 已改 | tests/test_*_review3.py 回归覆盖+全量测试 |

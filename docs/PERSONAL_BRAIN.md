@@ -148,7 +148,7 @@ markdown by default, `--json` / `--out` available):
 - Consent is recorded in state with an audit log (`record_consent`);
   deleting the state directory resets the brain entirely.
 
-## Humanisation, honestly
+## Humanisation
 
 The brain feels more human when three things hold: it starts from the
 person's own material instead of generic knowledge, it remembers what

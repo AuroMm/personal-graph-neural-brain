@@ -40,7 +40,7 @@ Warm restart (cached retriever, unchanged sources) is effectively free at
 these sizes: measured 0.01–0.19 s wall even under load, at both tiers.
 Day-to-day use pays ingestion once, then rank latency per task.
 
-## The 10k extrapolation, honestly
+## 10k extrapolation
 
 Two measured points give a power law `T(N) = T(1000) · (N/1000)^e`:
 

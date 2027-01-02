@@ -1,56 +1,51 @@
-"""GNN-core retrieval over a personal Markdown knowledge base.
+"""Graph retrieval over a personal Markdown knowledge base.
 
-The trainable relation-aware GNN (``pgnr.gnn``) is the sole core engine:
-graph embeddings, propagation, ranking, feedback training, skill routing
-and query expansion all run through it.  PPR/APPNP are retained only as
-initialisation/control features; BM25/vector are seed recall and
-cold-start fallback.
+Architecture, as built (not as aspired to): heuristic graph propagation
+(personalised PageRank + APPNP) and text signals (BM25, TF-IDF/SVD
+vectors, chunk-max, entity overlap) produce reranker features; a
+trainable relation-aware graph encoder (``pgnr.gnn``, pure NumPy,
+hand-written backprop, link-prediction objective on known fact edges)
+adds ``gnn`` / ``gnn_expand`` features when enabled; feature weights
+are fitted by coordinate ascent on validation queries (objective
+Hit@5 + 0.3 * MRR, negative weights allowed), optionally forcing the
+GNN weight highest (``gnn_dominant``) and refitting the rest around
+that constraint.  Configuration search perturbs relation weights,
+PPR/APPNP parameters and seed sources around the incumbent best.
+No single component is "the" engine: propagation, the GNN encoder and
+the learned linear fusion each contribute, and docs/EVALUATION.md
+reports the with/without ablation.
 
-Method (see docs/ARCHITECTURE.md for the full derivation)
----------------------------------------------------------
-1.  Heterogeneous graph: document, chunk, entity, tool and category nodes,
-    joined by typed relations (doc-chunk, chunk-adjacent, doc-entity,
-    chunk-entity, doc-tool, doc-category, doc-doc-fact).
-2.  Text signals: word TF-IDF + character TF-IDF -> truncated SVD embeddings,
-    BM25, chunk-max cosine, entity overlap, common-entity similarity.
-3.  Seed recall expansion: entity-diffusion seeds (bm25x / fusedx) and
-    pseudo-relevance-feedback query expansion (PRF / Rocchio).
-4.  Graph propagation: personalised PageRank (PPR) from seed documents and
-    APPNP-style 2-layer propagation with a teleport/skip term, which is the
-    standard guard against over-smoothing.
-5.  Learned linear reranker: feature weights (negative weights allowed, to
-    suppress category interference) fitted by coordinate ascent on a
-    validation split, objective Hit@5 + 0.3 * MRR.
-6.  Configuration search: local perturbation around the incumbent best,
-    multi-configuration PPR ensembles, and global exploration.
+Heterogeneous graph: document, chunk, entity, tool, category and
+person nodes joined by typed relations (doc-chunk, chunk-adjacent,
+doc-entity, chunk-entity, doc-tool, doc-category, doc-doc-fact,
+doc-doc-similar, doc-doc-temporal, doc-person).  Seed recall uses
+entity diffusion (bm25x / fusedx) and pseudo-relevance feedback
+(PRF / Rocchio); APPNP's teleport term guards against over-smoothing.
 
-Honesty note: the core above is graph propagation + learned reranking +
-parameter search, not back-propagation.  An optional trainable
-relation-aware graph encoder (``pgnr.gnn``, pure NumPy, hand-written
-backprop, link-prediction objective on known fact edges) can add one
-extra reranker feature when ``SearchConfig.gnn_enabled`` is on; it
-coexists with propagation rather than replacing it, and its feature
-weight is learned on validation queries like every other feature.
-See docs/EVALUATION.md for the with/without ablation that decides the
-default.
-
-Evaluation protocol: by default fact edges are split in half.  Only the
-training half enters the graph; relevance is judged on the held-out half, and
-feature weights are learned on validation queries while final numbers come
-from untouched test queries.  ``protocol="transductive"`` reproduces the
-original private-corpus setup (all known links in the graph) and is labelled
-as such wherever it is reported, because it is an easier task.
+Evaluation protocol: by default fact edges are split in half.  Only
+the training half enters the graph; relevance is judged on the
+held-out half, weights are learned on validation queries and final
+numbers come from test queries.  Held-out pairs whose endpoints fall
+on opposite sides of the validation/test split are dropped from
+judging (no cross-side leakage), validation/test documents are
+label-masked and frozen in the GNN, and ``same_cat``-style label
+features are not used.  The graph itself is transductive (all
+documents are nodes); ``protocol="transductive"`` additionally puts
+all known links in the graph and is labelled as the easier task
+wherever it is reported.
 """
 
 from __future__ import annotations
 
 import json
 import math
+import os
+import tempfile
 import random
 import re
 import time
-from collections import Counter, defaultdict
-from dataclasses import dataclass, field
+from collections import Counter, OrderedDict, defaultdict
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
 import numpy as np
@@ -61,9 +56,6 @@ from sklearn.preprocessing import normalize
 
 from .corpus import Document, chunk_document
 from .gnn import GNNConfig, RelationGNN
-
-TOKEN_PATTERN = r"(?u)[a-zA-Z][a-zA-Z0-9_\-]{1,}|[\u4e00-\u9fff]{2,4}"
-_TOKEN_RE = re.compile(r"[a-zA-Z][a-zA-Z0-9_\-]{1,}|[\u4e00-\u9fff]{2,4}")
 
 RELATION_ORDER = [
     "doc-chunk", "chunk-adjacent", "doc-entity", "chunk-entity",
@@ -102,6 +94,47 @@ def tokenise(text: str) -> list[str]:
     return tokens
 
 
+def _word_tokenizer(text):
+    """TfidfVectorizer tokenizer accepting raw text or pre-tokenised lists.
+
+    Pre-tokenised input lets ``_fit`` reuse the incremental token cache
+    instead of re-tokenising the whole corpus inside the vectorizer;
+    raw strings (online queries) are tokenised on the spot.
+    """
+    if isinstance(text, (list, tuple)):
+        return list(text)
+    return tokenise(text)
+
+
+def _json_default(obj):
+    if isinstance(obj, np.generic):
+        return obj.item()
+    if isinstance(obj, np.ndarray):
+        return obj.tolist()
+    if isinstance(obj, Path):
+        return str(obj)
+    raise TypeError(f"not JSON serialisable: {type(obj).__name__}")
+
+
+def _atomic_write_text(path: Path, text: str) -> None:
+    """Write via a same-directory temp file + os.replace (no torn files)."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=str(path.parent),
+                               prefix=f".{path.name}.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
 def rank_normalise(scores: np.ndarray) -> np.ndarray:
     """Map each row of positive scores to (0, 1] by rank; best -> ~1.
 
@@ -118,17 +151,22 @@ def rank_normalise(scores: np.ndarray) -> np.ndarray:
         positive = row > 0
         if not positive.any():
             continue
-        # Rank of each value = number of strictly greater values.
-        greater = (row[None, :] > row[:, None]).sum(axis=1)
-        out[i, positive] = 1.0 - greater[positive] / n
+        # Rank of each value = number of strictly greater values, via
+        # unique-value counts (O(n log n); ties share a rank).  The old
+        # pairwise comparison allocated an nd x nd matrix per row.
+        _, inverse, counts = np.unique(-row[positive],
+                                       return_inverse=True,
+                                       return_counts=True)
+        greater = np.cumsum(counts) - counts
+        out[i, positive] = 1.0 - greater[inverse] / n
     return out.astype(np.float32)
 
 
 def retrieval_metrics(scores: np.ndarray, queries: np.ndarray, relevance: np.ndarray) -> dict:
     """Hit@5, Hit@10, Precision@5 and MRR for the given query rows."""
-    if len(queries) == 0:
+    if len(queries) == 0 or scores.size == 0 or scores.shape[1] == 0:
         return {"Hit5": 0.0, "Hit10": 0.0, "P5": 0.0, "MRR": 0.0, "queries": 0}
-    k = min(10, scores.shape[1])
+    k = max(1, min(10, scores.shape[1]))
     top = np.argpartition(-scores[queries], k - 1, axis=1)[:, :k]
     top = np.array([t[np.argsort(-scores[q, t])] for q, t in zip(queries, top)])
     hits5, hits10, p5, rr = [], [], [], []
@@ -198,9 +236,16 @@ class GraphRetriever:
     """Fit the graph + text signals once; search configurations on top."""
 
     def __init__(self, documents: list[Document], config: SearchConfig | None = None,
-                 cache_dir: str | Path | None = None):
+                 cache_dir: str | Path | None = None,
+                 gnn_params: dict | None = None, train_gnn: bool = True):
+        """``gnn_params`` loads saved RelationGNN weights instead of
+        training; ``train_gnn=False`` builds the encoder untrained
+        (inference path: never silently retrain at query time)."""
         self.documents = documents
         self.config = config or SearchConfig()
+        self._pretrained_gnn_params = gnn_params
+        self._train_gnn = train_gnn
+        self._appnp_cache: dict = {}
         self.cache_dir = Path(cache_dir) if cache_dir else None
         self.cache_stats = {"hits": 0, "misses": 0}
         self.nd = len(documents)
@@ -212,6 +257,8 @@ class GraphRetriever:
     def _fit(self) -> None:
         cfg = self.config
         docs, nd = self.documents, self.nd
+        if nd == 0:
+            raise ValueError("corpus must contain at least 1 document")
         texts = [d.text for d in docs]
         queries = [d.query_text for d in docs]
 
@@ -226,17 +273,31 @@ class GraphRetriever:
 
         # --- text embeddings: word TF-IDF + char TF-IDF -> SVD -------------
         self.word_vec = TfidfVectorizer(
-            max_features=40_000, ngram_range=(1, 1), tokenizer=tokenise, token_pattern=None,
+            max_features=40_000, ngram_range=(1, 1), tokenizer=_word_tokenizer,
+            preprocessor=lambda x: x, lowercase=False, token_pattern=None,
             sublinear_tf=True, min_df=2 if nd >= 8 else 1)
         self.char_vec = TfidfVectorizer(
             max_features=20_000, analyzer="char_wb", ngram_range=(2, 4),
             sublinear_tf=True, min_df=2 if nd >= 8 else 1)
-        x_word = self.word_vec.fit_transform(texts + chunks)
-        x_char = self.char_vec.fit_transform(texts + chunks)
+        # Pre-tokenised through the incremental cache: the vectorizer
+        # must not re-tokenise the whole corpus behind the cache's back.
+        tokenised_all = self._tokenise_cached(texts + chunks)
+        self._tokenised_docs = tokenised_all[:nd]
+        try:
+            x_word = self.word_vec.fit_transform(tokenised_all)
+        except ValueError:  # empty vocabulary (e.g. single-letter docs)
+            self.word_vec = None
+            x_word = csr_matrix((nd + nc, 0), dtype=np.float32)
+        try:
+            x_char = self.char_vec.fit_transform(texts + chunks)
+        except ValueError:
+            self.char_vec = None
+            x_char = csr_matrix((nd + nc, 0), dtype=np.float32)
         x_all = hstack([x_word, x_char]).tocsr()
-        dim = int(min(cfg.embedding_dim, min(x_all.shape) - 1))
-        dim = max(dim, 2)
-        self.svd = TruncatedSVD(n_components=dim, random_state=7)
+        max_comp = min(x_all.shape) - 1
+        dim = max(1, min(cfg.embedding_dim, max_comp)) if max_comp >= 1 else 2
+        self.svd = (TruncatedSVD(n_components=dim, random_state=7)
+                    if max_comp >= 1 else None)
         if cfg.embedding_backend == "sentence-transformers":
             # Optional semantic embeddings; same held-out protocol judges
             # them.  Lazy import: the default install stays dependency-light.
@@ -252,19 +313,31 @@ class GraphRetriever:
             dim = z.shape[1]
         else:
             self._st_model = None
-            z = normalize(self.svd.fit_transform(x_all)).astype(np.float32)
+            if self.svd is None:
+                # Too few features/rows for SVD: zero embeddings keep the
+                # graph/BM25 paths working instead of crashing the fit.
+                z = np.zeros((nd + nc, dim), dtype=np.float32)
+            else:
+                z = normalize(self.svd.fit_transform(x_all)).astype(np.float32)
+                if z.shape[1] < 2:  # keep a minimum usable width
+                    z = np.hstack([z, np.zeros((z.shape[0], 2 - z.shape[1]),
+                                                dtype=np.float32)])
+                    dim = z.shape[1]
         self.doc_emb, self.chunk_emb = z[:nd], z[nd:]
         self.query_emb = self._embed(queries)
 
         # --- BM25 (self-contained; no extra dependency) --------------------
-        self._fit_bm25(texts)
+        self._fit_bm25(texts, tokenised=self._tokenised_docs)
         bm25_scores = np.array([self._bm25_scores(q) for q in queries], dtype=np.float32)
 
         # --- entities -------------------------------------------------------
-        vocab = self.word_vec.get_feature_names_out()
+        vocab = (self.word_vec.get_feature_names_out()
+                 if self.word_vec is not None else np.array([], dtype=object))
         df = np.asarray((x_word[:nd] > 0).sum(axis=0)).ravel()
-        idf = self.word_vec.idf_
-        df_cap = max(80, int(nd * 0.25))
+        idf = self.word_vec.idf_ if self.word_vec is not None else np.zeros(0)
+        # Proportional cap: a fixed floor of 80 lets every generic word
+        # become a hub entity in a small corpus.
+        df_cap = max(2, int(nd * 0.3))
         stopwords = {"the", "and", "for", "with", "that", "this", "from", "are",
                      "was", "were", "has", "have", "not", "but", "all", "can",
                      "will", "one", "two", "per", "via", "its", "it", "in",
@@ -282,7 +355,14 @@ class GraphRetriever:
         candidates.sort(key=lambda j: -df[j] * idf[j])
         tools = [t for t in cfg.tools if len(t) >= 4]
         categories = sorted(set(self.labels))
-        budget = max(0, cfg.max_nodes - nd - nc - len(tools) - len(categories))
+        # Person nodes count against max_nodes too: extract them before
+        # the entity budget is computed, not appended past the cap.
+        person_docs = self._extract_persons(texts)
+        persons = [n for n, _ in sorted(person_docs.items(),
+                                        key=lambda kv: -len(kv[1]))
+                   if len(person_docs[n]) >= 2][:200]
+        budget = max(0, cfg.max_nodes - nd - nc - len(tools)
+                     - len(categories) - len(persons))
         entity_idx = np.array(candidates[:budget], dtype=int)
         self.entity_idx = entity_idx
         raw_names = [str(vocab[j]) for j in entity_idx]
@@ -290,12 +370,16 @@ class GraphRetriever:
         # nodes collapse into their canonical node before edges are built.
         merges = dict(getattr(cfg, "entity_merges", {}) or {})
         canonical_names: list[str] = []
+        canon_to_idx: dict[str, int] = {}
         fold_map: list[int] = []
         for name in raw_names:
             canon = merges.get(name, name)
-            if canon not in canonical_names:
+            idx = canon_to_idx.get(canon)
+            if idx is None:
+                idx = len(canonical_names)
+                canon_to_idx[canon] = idx
                 canonical_names.append(canon)
-            fold_map.append(canonical_names.index(canon))
+            fold_map.append(idx)
         self.entity_names = canonical_names
         ne = len(canonical_names)
         if len(entity_idx):
@@ -305,10 +389,12 @@ class GraphRetriever:
                         shape=(len(fold_map), ne))
             merged = ((x_word[:nd][:, entity_idx] > 0).astype(np.float32)
                       @ fold)
+            self._entity_fold = fold
             self.doc_entity = (merged > 0).astype(np.float32).tocsr()
             self._x_ent_merged = (((x_word[:, entity_idx] > 0)
                                    .astype(np.float32) @ fold) > 0)
         else:
+            self._entity_fold = None
             self.doc_entity = csr_matrix((nd, 0), dtype=np.float32)
             self._x_ent_merged = None
 
@@ -341,9 +427,11 @@ class GraphRetriever:
                     else:
                         add("chunk-entity", off_c + int(r - nd), off_e + e)
         lowered = [t.lower() for t in texts]
+        tool_res = [re.compile(r"(?<![a-z0-9])" + re.escape(t.lower())
+                               + r"(?![a-z0-9])") for t in tools]
         for i, low in enumerate(lowered):
-            for ti, name in enumerate(tools):
-                if name.lower() in low:
+            for ti, pattern in enumerate(tool_res):
+                if pattern.search(low):
                     add("doc-tool", i, off_t + ti)
         cat_index = {c: i for i, c in enumerate(categories)}
         for i, label in enumerate(self.labels):
@@ -379,7 +467,9 @@ class GraphRetriever:
                 for offset in range(sim.shape[0]):
                     i = start + offset
                     sim[offset, i] = -1
-                    for j in np.argsort(-sim[offset])[:3]:
+                    k_sim = min(3, nd)
+                    cand = np.argpartition(-sim[offset], k_sim - 1)[:k_sim]
+                    for j in cand[np.argsort(-sim[offset][cand])]:
                         if sim[offset, j] > 0.5:
                             similar_pairs.add((min(i, int(j)), max(i, int(j))))
             # Held-out fact pairs must not re-enter the graph disguised as
@@ -404,19 +494,13 @@ class GraphRetriever:
         if len(by_day) >= 3:
             for group in by_day.values():
                 if len(group) <= 10:
+                    group = sorted(group, key=lambda i: docs[i].mtime)
                     for a, b in zip(group, group[1:]):
                         add("doc-doc-temporal", a, b)
                         temporal += 1
         self._temporal_pairs = temporal
 
-        # --- person nodes: @mentions and Capitalised Names --------------
-        person_docs: dict[str, list[int]] = {}
-        for i, text in enumerate(texts):
-            names = set(re.findall(r"@([A-Za-z][A-Za-z0-9_\-]{1,30})", text))
-            names |= set(re.findall(r"\b([A-Z][a-z]+ [A-Z][a-z]+)\b", text))
-            for name in names:
-                person_docs.setdefault(name, []).append(i)
-        persons = [n for n, ds in person_docs.items() if len(ds) >= 2][:200]
+        # --- person nodes (extracted earlier for the node budget) -------
         self.person_names = persons
         # Person nodes are appended after existing offsets; grow n_nodes.
         person_offset = n_nodes
@@ -465,6 +549,16 @@ class GraphRetriever:
                 rows = x_ent.indices[x_ent.indptr[e]:x_ent.indptr[e + 1]]
                 if len(rows):
                     z_all[off_e + e] = z[rows].mean(axis=0)
+        # Tool/category/person nodes likewise start from their documents'
+        # mean embedding; all-zero starts would make APPNP's teleport
+        # term absorb and weaken every signal routed through them.
+        linked: dict[int, list[int]] = defaultdict(list)
+        for a, b in zip(src, dst):
+            if a < nd <= b:
+                linked[b].append(a)
+        for node, doc_ids in linked.items():
+            if node >= off_t:  # tools, categories, persons
+                z_all[node] = z[doc_ids].mean(axis=0)
         self.node_emb = normalize(z_all).astype(np.float32)
         # AML motif features per node: fan-in/fan-out degree, relation
         # diversity, doc-doc cycle participation (triangle-ish closure).
@@ -472,8 +566,14 @@ class GraphRetriever:
         if len(src):
             deg = np.bincount(np.array(src), minlength=n_nodes).astype(np.float64)
             motif[:, 0] = np.log1p(deg) / max(np.log1p(deg.max()), 1e-9)
-            for node in range(min(n_nodes, nd)):
-                motif[node, 1] = motif[node, 0]
+            # Column 1: heterogeneous-neighbour share (edges to non-doc
+            # nodes / degree).  It used to duplicate column 0 exactly —
+            # in an undirected graph in-degree == out-degree.
+            hetero = np.zeros(n_nodes)
+            for a, b in zip(src, dst):
+                if (a < nd) != (b < nd):
+                    hetero[a] += 1
+            motif[:, 1] = hetero / np.maximum(deg, 1)
             rel_div = np.zeros(n_nodes)
             seen = [set() for _ in range(n_nodes)]
             for a, t in zip(src, typ):
@@ -486,7 +586,11 @@ class GraphRetriever:
             for a, nbrs in doc_adj.items():
                 triangles = sum(len(nbrs & doc_adj.get(b, set()))
                                 for b in nbrs) / 2
-                motif[a, 3] = min(1.0, triangles / max(len(nbrs), 1))
+                k = len(nbrs)
+                # Local clustering coefficient: triangles over the maximum
+                # possible k(k-1)/2, not over k (which saturates at 1).
+                motif[a, 3] = (2.0 * triangles / (k * (k - 1))
+                               if k >= 2 else 0.0)
         self.motif_features = motif
         self.gnn_node_features = np.hstack(
             [self.node_emb, 0.5 * motif]).astype(np.float32)
@@ -495,23 +599,21 @@ class GraphRetriever:
         vector = (self.query_emb @ self.doc_emb.T).astype(np.float32)
         chunk_cos = self.query_emb @ self.chunk_emb.T
         chunk_max = np.full((nd, nd), -1.0, dtype=np.float32)
-        for di in range(nd):
-            mask = self.chunk_doc == di
-            if mask.any():
-                chunk_max[:, di] = chunk_cos[:, mask].max(axis=1)
+        if nc:
+            order = np.argsort(self.chunk_doc, kind="stable")
+            sorted_docs = self.chunk_doc[order]
+            starts = np.flatnonzero(
+                np.r_[True, sorted_docs[1:] != sorted_docs[:-1]])
+            segment_max = np.maximum.reduceat(chunk_cos[:, order], starts,
+                                              axis=1)
+            chunk_max[:, sorted_docs[starts]] = segment_max
         if ne:
             doc_ent = normalize(self.doc_entity.astype(np.float32))
             self._doc_ent_norm = doc_ent
             # Query entities fold through the same alias map.
             q_raw = (self.word_vec.transform(queries)[:, entity_idx] > 0).astype(np.float32)
-            if q_raw.shape[1] != ne:
-                from scipy.sparse import csr_matrix as _csr
-                fold_map_q = [canonical_names.index(merges.get(n, n))
-                              for n in raw_names]
-                fold = _csr((np.ones(len(fold_map_q)),
-                             (np.arange(len(fold_map_q)), fold_map_q)),
-                            shape=(len(fold_map_q), ne))
-                q_raw = ((q_raw @ fold) > 0).astype(np.float32)
+            if self._entity_fold is not None:
+                q_raw = ((q_raw @ self._entity_fold) > 0).astype(np.float32)
             query_ent = normalize(q_raw)
             entity = np.asarray((query_ent @ doc_ent.T).todense(), dtype=np.float32)
             weighted = normalize(self.doc_entity.astype(np.float32))
@@ -521,11 +623,19 @@ class GraphRetriever:
             entity = np.zeros((nd, nd), dtype=np.float32)
             common = np.zeros((nd, nd), dtype=np.float32)
         self.common_entity = common
-        same_cat = (self.labels[None, :] == self.labels[:, None]).astype(np.float32)
+        # common_entity feature = BM25-seed diffusion through doc-doc
+        # common-entity similarity — the identical formula query_features
+        # computes online, so the learned weight means the same thing in
+        # training and inference.  Self-seed is zeroed offline (an online
+        # query has no self document).  No same_cat feature: the query's
+        # true category is unavailable online, so it was pure leakage.
+        seed_w = rank_normalise(bm25_scores)
+        np.fill_diagonal(seed_w, 0.0)
+        common_feature = (seed_w @ common).astype(np.float32)
 
         self.base_scores = {
             "vector": vector, "chunk_max": chunk_max, "bm25": bm25_scores,
-            "entity": entity, "common_entity": common.copy(), "same_cat": same_cat,
+            "entity": entity, "common_entity": common_feature,
         }
         for scores in self.base_scores.values():
             np.fill_diagonal(scores, -1e9)
@@ -543,9 +653,41 @@ class GraphRetriever:
         for label in sorted(set(self.labels[fact_queries].tolist())):
             group = fact_queries[self.labels[fact_queries] == label]
             group = rng_split.permutation(group)
-            cut = max(1, int(len(group) * 0.6)) if len(group) > 2 else len(group)
+            # A 2-query category still contributes one test query; a
+            # 1-query category can only go to validation.
+            cut = (max(1, int(len(group) * 0.6)) if len(group) > 2
+                   else 1 if len(group) == 2 else len(group))
             validation.extend(group[:cut].tolist())
             test.extend(group[cut:].tolist())
+        if cfg.protocol != "transductive" and validation and test:
+            # Drop judged pairs straddling the validation/test split:
+            # tuning on a->b in validation must not consume the test
+            # pair (a, b) as a side effect.
+            val_set, test_set = set(validation), set(test)
+            cross = [(a, b) for a, b in relevance_pairs
+                     if (a in val_set and b in test_set)
+                     or (a in test_set and b in val_set)]
+            kept_val = [i for i in validation
+                        if any(self.relevance[i, j] and (min(i, j), max(i, j))
+                               not in {(min(a, b), max(a, b))
+                                       for a, b in cross}
+                               for j in range(nd))]
+            kept_test = [i for i in test
+                         if any(self.relevance[i, j]
+                                and (min(i, j), max(i, j))
+                                not in {(min(a, b), max(a, b))
+                                        for a, b in cross}
+                                for j in range(nd))]
+            if kept_val and kept_test:
+                for a, b in cross:
+                    self.relevance[a, b] = self.relevance[b, a] = False
+                validation, test = kept_val, kept_test
+            else:
+                # Tiny corpus: every judged pair straddles the split.
+                # Judge on validation queries only (test falls back to
+                # them below) rather than emptying the evaluation.
+                validation = sorted(val_set | test_set)
+                test = []
         if not test:  # tiny corpus: fall back to judging on validation queries
             test = validation
         self.validation_queries = np.sort(np.array(validation, dtype=int))
@@ -575,6 +717,14 @@ class GraphRetriever:
             self.gnn_effective_epochs = epochs
             cat_index = {c: i for i, c in enumerate(categories)}
             doc_labels = np.array([cat_index[l] for l in self.labels])
+            judged = np.array([], dtype=int)
+            if cfg.protocol != "transductive":
+                # Validation/test documents are judged, not trained on:
+                # mask their category labels (-1 = unlabelled) so the
+                # category head cannot memorise the judged side.
+                judged = np.unique(np.concatenate(
+                    [self.validation_queries, self.test_queries]))
+                doc_labels[judged] = -1
             self.gnn = RelationGNN(
                 self.gnn_node_features, self.edge_src, self.edge_dst, self.edge_type,
                 RELATION_ORDER, nd,
@@ -586,17 +736,44 @@ class GraphRetriever:
                           category_weight=cfg.gnn_category_weight,
                           max_edges_per_relation=max_edges),
                 doc_labels=doc_labels)
-            # Anchor/category heads train on training-side docs only.
+            # Anchor/category heads train on training-side docs only:
+            # judged (validation/test) documents are frozen in the GNN
+            # and excluded from anchors.
+            judged_set = set(judged.tolist())
             anchor_idx = np.array(sorted(
-                {i for pair in self.graph_fact_pairs for i in pair}), dtype=int)
+                {i for pair in self.graph_fact_pairs for i in pair}
+                - judged_set), dtype=int)
             self.gnn_anchor_idx = anchor_idx
-            if not cfg.gnn_frozen_random:
+            if len(judged):
+                self.gnn.freeze_docs(judged)
+            if self._pretrained_gnn_params:
+                self.load_gnn_params(self._pretrained_gnn_params)
+            elif self._train_gnn and not cfg.gnn_frozen_random:
                 self.gnn.fit(self.graph_fact_pairs,
                              forbidden_pairs=self.held_out_fact_pairs,
                              query_features=self._gnn_query_input(self.query_emb),
                              anchor_indices=anchor_idx)
-                self.gnn.fit_attention(self._gnn_query_input(self.query_emb[anchor_idx]), anchor_idx)
+                if len(anchor_idx):
+                    self.gnn.fit_attention(
+                        self._gnn_query_input(self.query_emb[anchor_idx]),
+                        anchor_idx)
             self.refresh_gnn_embeddings()
+
+    def load_gnn_params(self, params: dict) -> None:
+        """Load saved RelationGNN weights (shape-checked, no retraining)."""
+        if getattr(self, "gnn", None) is None:
+            raise ValueError("no GNN encoder to load weights into")
+        for name, value in params.items():
+            arr = np.asarray(value, dtype=np.float64)
+            current = self.gnn.params.get(name)
+            if current is None:
+                raise ValueError(f"unknown GNN parameter {name!r}")
+            if arr.shape != current.shape:
+                raise ValueError(
+                    f"GNN parameter {name!r} shape {arr.shape} != "
+                    f"expected {current.shape} (corpus/config changed?)")
+            self.gnn.params[name] = arr
+        self.refresh_gnn_embeddings()
 
     def refresh_gnn_embeddings(self) -> None:
         """Recompute cached GNN embeddings (after fit / feedback tune)."""
@@ -607,45 +784,125 @@ class GraphRetriever:
         self.gnn_relation_emb = self.gnn.relation_doc_embeddings()
 
     def gnn_expand_query(self, text: str, top_k: int = 8) -> dict:
-        """Query expansion through GNN entity/person neighbours."""
-        if getattr(self, "gnn", None) is None:
-            return {"entities": [], "persons": [], "documents": []}
-        q = self.gnn.encode_query(self._gnn_query_input(self._embed([text])))[0]
-        off = self.offsets
+        """Query expansion through GNN entity/person neighbours.
+
+        Computes only the GNN signals it returns — not the full
+        BM25/PRF/PPR/APPNP feature stack.
+        """
+        top_k = max(0, int(top_k))
         out: dict = {"entities": [], "persons": [], "documents": []}
+        if top_k == 0 or getattr(self, "gnn", None) is None:
+            return out
+        query_emb = self._embed([text])
+        q = self.gnn.encode_query(self._gnn_query_input(query_emb))[0]
+        off = self.offsets
+
+        def top_items(sims, names, key):
+            k = min(top_k, len(names))
+            if not k:
+                return
+            cand = np.argpartition(-sims, k - 1)[:k]
+            for j in cand[np.argsort(-sims[cand])]:
+                out[key].append({{"entities": "entity", "persons": "person"}[key]: names[int(j)],
+                                 "score": round(float(sims[j]), 4)})
+
         if self.entity_names:
             sims = self.gnn_node_emb[off["entity"]:off["entity"] + len(self.entity_names)] @ q
-            for j in np.argsort(-sims)[:top_k]:
-                out["entities"].append(
-                    {"entity": self.entity_names[int(j)],
-                     "score": round(float(sims[j]), 4)})
+            top_items(sims, self.entity_names, "entities")
         if self.person_names:
             sims = self.gnn_node_emb[off["person"]:off["person"] + len(self.person_names)] @ q
-            for j in np.argsort(-sims)[:top_k]:
-                out["persons"].append(
-                    {"person": self.person_names[int(j)],
-                     "score": round(float(sims[j]), 4)})
-        scores, _ = self.query_features(text, {"spec": {"preset": 2},
-                                               "weights": {"gnn": 1.0,
-                                                           "gnn_expand": 1.0}})
-        for idx in np.argsort(-scores)[:top_k]:
+            top_items(sims, self.person_names, "persons")
+        base = {"bm25": self._bm25_scores(text)[None, :],
+                "vector": (query_emb @ self.doc_emb.T).astype(np.float32)}
+        gnn_scores = self._gnn_scores(base, query_emb, mask_self=False)
+        expand = self._gnn_expand_scores(query_emb)
+        scores = np.zeros(self.nd, dtype=np.float64)
+        if gnn_scores is not None:
+            scores += rank_normalise(gnn_scores)[0]
+        if expand is not None:
+            scores += rank_normalise(expand)[0]
+        k = min(top_k, self.nd)
+        cand = np.argpartition(-scores, k - 1)[:k]
+        for idx in cand[np.argsort(-scores[cand])]:
             out["documents"].append(self.documents[int(idx)].doc_id)
         return out
 
+    @staticmethod
+    def _extract_persons(texts: list[str]) -> dict[str, list[int]]:
+        """@mentions + Capitalised Name pairs, minus title-case phrases.
+
+        Two capitalised words are usually a heading ("Machine
+        Learning"), not a person; a stoplist of common title words
+        keeps the worst offenders out of the graph.  Callers rank by
+        document frequency, not first appearance.
+        """
+        title_words = {"machine", "learning", "personal", "brain", "graph",
+                       "neural", "network", "pull", "request", "open",
+                       "source", "data", "science", "deep", "natural",
+                       "language", "processing", "artificial", "intelligence",
+                       "new", "york", "san", "francisco", "united", "states",
+                       "project", "management", "user", "guide", "getting",
+                       "started", "doctor", "probe"}
+        person_docs: dict[str, list[int]] = {}
+        for i, text in enumerate(texts):
+            names = set(re.findall(r"@([A-Za-z][A-Za-z0-9_\-]{1,30})", text))
+            for name in re.findall(r"\b([A-Z][a-z]+ [A-Z][a-z]+)\b", text):
+                if not any(w.lower() in title_words for w in name.split()):
+                    names.add(name)
+            for name in names:
+                person_docs.setdefault(name, []).append(i)
+        return person_docs
+
     def _fact_pairs(self) -> list[tuple[int, int]]:
-        """Explicit cross-references: a document naming another's file stem."""
+        """Explicit cross-references between documents.
+
+        Recognised forms: ``[[wikilink]]`` / ``[[path/stem|alias]]``,
+        Markdown links and bare ``stem.md`` mentions (any stem length,
+        CJK included), CJK stems mentioned verbatim, and bare mentions
+        of distinctive (>=5 char, non-generic) Latin stems.  Short or
+        generic Latin stems (``plan``, ``notes``) only count through an
+        explicit link form, never as ordinary words in prose.
+        """
+        generic = {"readme", "index", "adoption", "result", "playbook",
+                   "notes", "note", "model", "guide", "plan", "main",
+                   "home", "misc", "temp", "test", "data", "info", "page",
+                   "post", "blog", "news", "help", "about", "intro",
+                   "overview", "summary", "report", "draft", "final",
+                   "general", "common", "shared", "other", "stuff"}
         stem_to_docs: dict[str, list[int]] = defaultdict(list)
-        generic = {"readme", "index", "adoption", "result", "playbook", "notes"}
         for i, doc in enumerate(self.documents):
-            if len(doc.stem) >= 5 and doc.stem not in generic:
+            if doc.stem:
                 stem_to_docs[doc.stem].append(i)
+        cjk_stems = [st for st in stem_to_docs
+                     if len(st) >= 2 and any("\u4e00" <= c <= "\u9fff"
+                                             for c in st)]
         pairs: set[tuple[int, int]] = set()
+
+        def link(i: int, stem: str) -> None:
+            for j in stem_to_docs.get(stem, []):
+                if i != j:
+                    pairs.add((min(i, j), max(i, j)))
+
         for i, doc in enumerate(self.documents):
-            mentioned = set(re.findall(r"[a-z0-9][a-z0-9_\-]{4,}", doc.text.lower()))
+            text = doc.text
+            lowered = text.lower()
+            # Explicit link forms: any stem, including short/CJK.
+            for ref in re.findall(r"\[\[([^\]|#]+)", text):
+                link(i, Path(ref.strip()).stem.lower())
+            for ref in re.findall(r"\]\(([^)\s]+)\)", text):
+                link(i, Path(ref).stem.lower())
+            for ref in re.findall(
+                    r"([a-zA-Z0-9_\-\u4e00-\u9fff]+)\.md\b", text):
+                link(i, ref.lower())
+            # Bare distinctive Latin stems as whole words.
+            mentioned = set(re.findall(r"[a-z0-9][a-z0-9_\-]{4,}", lowered))
             for stem in mentioned & stem_to_docs.keys():
-                for j in stem_to_docs[stem]:
-                    if i != j:
-                        pairs.add((min(i, j), max(i, j)))
+                if stem not in generic:
+                    link(i, stem)
+            # CJK stems mentioned verbatim (no word boundaries in CJK).
+            for stem in cjk_stems:
+                if stem in lowered:
+                    link(i, stem)
         return sorted(pairs)
 
     # ------------------------------------------------------------------ BM25
@@ -653,7 +910,9 @@ class GraphRetriever:
         """Incremental tokenisation cache keyed by content hash.
 
         Rebuilding after a few notes change should not re-tokenise the
-        whole corpus.  Cache lives in the person's state directory.
+        whole corpus.  Cache lives in the person's state directory,
+        is LRU-bounded, and is written atomically (a crash mid-write
+        must not truncate it).
         """
         if self.cache_dir is None:
             return [tokenise(t) for t in texts]
@@ -661,14 +920,20 @@ class GraphRetriever:
         self.cache_dir.mkdir(parents=True, exist_ok=True)
         cache_file = self.cache_dir / "token-cache.json"
         try:
-            cache = json.loads(cache_file.read_text(encoding="utf-8"))
+            raw = json.loads(cache_file.read_text(encoding="utf-8"))
+            cache: OrderedDict = OrderedDict(
+                (k, v) for k, v in raw.items()
+                if isinstance(v, list)
+                and all(isinstance(t, str) for t in v)) \
+                if isinstance(raw, dict) else OrderedDict()
         except (OSError, ValueError):
-            cache = {}
+            cache = OrderedDict()
         out, dirty = [], False
         for text in texts:
             key = hashlib.sha1(text.encode()).hexdigest()
             if key in cache:
                 self.cache_stats["hits"] += 1
+                cache.move_to_end(key)  # LRU refresh
                 out.append(cache[key])
             else:
                 self.cache_stats["misses"] += 1
@@ -677,45 +942,74 @@ class GraphRetriever:
                 out.append(tokens)
                 dirty = True
         if dirty:
-            if len(cache) > 20000:  # bound growth; keep newest half
-                cache = dict(list(cache.items())[-10000:])
-            cache_file.write_text(json.dumps(cache, ensure_ascii=False),
-                                  encoding="utf-8")
+            while len(cache) > 20000:  # evict least-recently-used
+                cache.popitem(last=False)
+            _atomic_write_text(cache_file,
+                               json.dumps(cache, ensure_ascii=False))
         return out
 
-    def _fit_bm25(self, texts: list[str], k1: float = 1.5, b: float = 0.75) -> None:
+    def _fit_bm25(self, texts: list[str], k1: float = 1.5, b: float = 0.75,
+                  tokenised: list[list[str]] | None = None) -> None:
+        """Precompute BM25 as a sparse doc x term weight matrix.
+
+        Scoring is then one sparse matvec per query instead of a
+        Python loop over query terms x all documents.
+        """
         self._bm25_k1, self._bm25_b = k1, b
-        tokenised = self._tokenise_cached(texts)
+        if tokenised is None:
+            tokenised = self._tokenise_cached(texts)
         self._doc_len = np.array([len(t) for t in tokenised], dtype=np.float64)
         self._avg_len = float(self._doc_len.mean()) if len(self._doc_len) else 1.0
         df: Counter = Counter()
-        self._term_freq: list[Counter] = []
+        counters = []
         for tokens in tokenised:
             tf = Counter(tokens)
-            self._term_freq.append(tf)
+            counters.append(tf)
             df.update(tf.keys())
         n = len(texts)
-        self._bm25_idf = {t: math.log(1 + (n - c + 0.5) / (c + 0.5)) for t, c in df.items()}
+        self._bm25_idf = {t: math.log(1 + (n - c + 0.5) / (c + 0.5))
+                          for t, c in df.items()}
+        self._bm25_vocab = {t: j for j, t in enumerate(sorted(df))}
+        rows, cols, data = [], [], []
+        for i, tf in enumerate(counters):
+            norm = 1 - b + b * self._doc_len[i] / max(self._avg_len, 1e-9)
+            for term, freq in tf.items():
+                rows.append(i)
+                cols.append(self._bm25_vocab[term])
+                data.append(self._bm25_idf[term] * freq * (k1 + 1)
+                            / (freq + k1 * norm))
+        self._bm25_matrix = csr_matrix(
+            (np.array(data, dtype=np.float64), (rows, cols)),
+            shape=(n, len(self._bm25_vocab)))
 
     def _bm25_scores(self, query: str) -> np.ndarray:
-        scores = np.zeros(self.nd, dtype=np.float64)
-        for term in tokenise(query):
-            idf = self._bm25_idf.get(term)
-            if idf is None:
-                continue
-            for i, tf in enumerate(self._term_freq):
-                freq = tf.get(term, 0)
-                if freq:
-                    norm = 1 - self._bm25_b + self._bm25_b * self._doc_len[i] / max(self._avg_len, 1e-9)
-                    scores[i] += idf * freq * (self._bm25_k1 + 1) / (freq + self._bm25_k1 * norm)
-        return scores.astype(np.float32)
+        counts = Counter(t for t in tokenise(query)
+                         if t in self._bm25_vocab)
+        if not counts:
+            return np.zeros(self.nd, dtype=np.float32)
+        qvec = np.zeros(len(self._bm25_vocab), dtype=np.float64)
+        for term, count in counts.items():  # repeated terms count repeatedly
+            qvec[self._bm25_vocab[term]] = count
+        return (self._bm25_matrix @ qvec).astype(np.float32)
 
     def _embed(self, texts: list[str]) -> np.ndarray:
         if getattr(self, "_st_model", None) is not None:
             return normalize(self._st_model.encode(
                 texts, show_progress_bar=False)).astype(np.float32)
-        x = hstack([self.word_vec.transform(texts), self.char_vec.transform(texts)]).tocsr()
-        return normalize(self.svd.transform(x)).astype(np.float32)
+        if getattr(self, "svd", None) is None:
+            return np.zeros((len(texts), self.doc_emb.shape[1]),
+                            dtype=np.float32)
+        parts = []
+        for vec in (self.word_vec, self.char_vec):
+            parts.append(vec.transform(texts) if vec is not None
+                         else csr_matrix((len(texts), 0), dtype=np.float32))
+        x = hstack(parts).tocsr()
+        z = normalize(self.svd.transform(x)).astype(np.float32)
+        if z.shape[1] < self.doc_emb.shape[1]:
+            z = np.hstack([z, np.zeros(
+                (z.shape[0], self.doc_emb.shape[1] - z.shape[1]),
+                dtype=np.float32)])
+        return z
 
     # ------------------------------------------------------------- graph ops
     def time_decay_factors(self) -> np.ndarray:
@@ -773,61 +1067,119 @@ class GraphRetriever:
 
     def _ppr(self, adj: csr_matrix, seed_scores: np.ndarray, topk: int,
              alpha: float, hops: int) -> np.ndarray:
-        """Personalised PageRank from the top-k seed documents, per query row."""
+        """Personalised PageRank from the top-k seed documents, per query row.
+
+        Rows are processed in batches so peak memory is
+        batch x n_nodes, not rows x n_nodes.  No time decay here: decay
+        is applied once, to the final combined score (see _combine),
+        never per-feature or per-seed (that double-counted it and, with
+        negative feature weights, rewarded stale documents).
+        """
         rows = seed_scores.shape[0]
-        topk = int(min(topk, self.nd))
-        seed = np.zeros((rows, self.n_nodes), dtype=np.float32)
+        if rows == 0 or self.nd == 0:
+            return np.zeros((rows, self.nd), dtype=np.float32)
+        topk = max(1, int(min(topk, self.nd)))
         top = np.argpartition(-seed_scores, topk - 1, axis=1)[:, :topk]
-        decay = self.time_decay_factors()
-        for i in range(rows):
-            # Fresher seeds inject more propagation mass than stale ones.
-            seed[i, top[i]] = (np.maximum(seed_scores[i, top[i]], 0) + 1e-6) * decay[top[i]]
-        seed /= seed.sum(axis=1, keepdims=True)
-        current, out = seed.copy(), alpha * seed.copy()
-        for hop in range(hops):
-            current = (current @ adj).astype(np.float32)
-            out += ((1 - alpha) ** (hop + 1)) * current
-        return out[:, :self.nd].copy()
+        out = np.zeros((rows, self.nd), dtype=np.float32)
+        batch = 256
+        for start in range(0, rows, batch):
+            idx = slice(start, min(start + batch, rows))
+            seed = np.zeros((idx.stop - idx.start, self.n_nodes),
+                            dtype=np.float32)
+            for r, i in enumerate(range(idx.start, idx.stop)):
+                seed[r, top[i]] = np.maximum(seed_scores[i, top[i]], 0) + 1e-6
+            seed /= seed.sum(axis=1, keepdims=True)
+            current, acc = seed.copy(), alpha * seed.copy()
+            for hop in range(hops):
+                current = (current @ adj).astype(np.float32)
+                acc += ((1 - alpha) ** (hop + 1)) * current
+            out[idx] = acc[:, :self.nd]
+        return out
 
     def _appnp(self, adj: csr_matrix, alpha: float, layers: int = 2) -> tuple[np.ndarray, float]:
-        """APPNP-style propagation with teleport back to the raw embeddings."""
+        """APPNP-style propagation with teleport back to the raw embeddings.
+
+        The result depends only on (adjacency, alpha, layers) — not on
+        the query — so it is cached instead of recomputed per request.
+        """
+        cache = getattr(self, "_appnp_cache", None)
+        if cache is None:
+            cache = self._appnp_cache = {}
+        key = (id(adj), round(float(alpha), 6), int(layers))
+        if key in cache and cache[key][0] is adj:
+            return cache[key][1], cache[key][2]
         hidden = self.node_emb.copy()
         for _ in range(layers):
             hidden = (alpha * self.node_emb + (1 - alpha) * (adj @ hidden)).astype(np.float32)
         doc_hidden = normalize(hidden[:self.nd]).astype(np.float32)
         sample = doc_hidden[:min(300, self.nd)]
         mean_cos = float((sample @ sample.T).sum() / max(len(sample) * (len(sample) - 1), 1))
-        return doc_hidden, round(mean_cos, 4)
+        mean_cos = round(mean_cos, 4)
+        cache[key] = (adj, doc_hidden, mean_cos)
+        while len(cache) > 8:
+            cache.pop(next(iter(cache)))
+        return doc_hidden, mean_cos
 
     # -------------------------------------------------------------- features
     def _expand_seeds(self, rank_scores: np.ndarray, m: int = 20) -> np.ndarray:
         """Diffuse top-m seeds through common-entity similarity."""
-        m = int(min(m, self.nd))
+        m = max(1, int(min(m, self.nd)))
         top = np.argpartition(-rank_scores, m - 1, axis=1)[:, :m]
         weights = np.zeros_like(rank_scores)
         for i in range(rank_scores.shape[0]):
             weights[i, top[i]] = rank_scores[i, top[i]]
         return rank_normalise(weights @ self.common_entity)
 
+    def _text_query_emb(self, query_emb: np.ndarray) -> np.ndarray:
+        """Text-space query rows (doc_emb width), whatever the caller gave.
+
+        Callers have handed in GNN-space rows (text dim + 4 motif
+        columns, e.g. 132 vs doc_emb 128 on the full corpus); strip
+        the motif tail instead of crashing in a matmul.
+        """
+        q = np.asarray(query_emb)
+        width = self.doc_emb.shape[1]
+        if q.shape[1] > width:
+            q = q[:, :width]
+        elif q.shape[1] < width:
+            q = np.hstack([q, np.zeros((q.shape[0], width - q.shape[1]),
+                                        dtype=q.dtype)])
+        return q
+
     def _gnn_query_input(self, query_emb: np.ndarray) -> np.ndarray:
-        """Pad text query embedding with zero motif columns for the GNN."""
+        """Pad text query embedding with zero motif columns for the GNN.
+
+        Always exactly ``gnn.d_in`` wide: text rows are first reduced
+        to doc_emb width, so an already-padded row never double-pads.
+        """
         gnn = getattr(self, "gnn", None)
-        if gnn is None or query_emb.shape[1] >= gnn.d_in:
+        if gnn is None:
             return query_emb
-        pad = np.zeros((query_emb.shape[0], gnn.d_in - query_emb.shape[1]),
-                       dtype=query_emb.dtype)
-        return np.hstack([query_emb, pad])
+        q = self._text_query_emb(query_emb)
+        if q.shape[1] >= gnn.d_in:
+            return q[:, :gnn.d_in]
+        pad = np.zeros((q.shape[0], gnn.d_in - q.shape[1]), dtype=q.dtype)
+        return np.hstack([q, pad])
 
     def encode_new_document(self, text: str) -> dict:
-        """Inductive encoding of a brand-new document, no retraining."""
+        """Inductive encoding of a brand-new document, no retraining.
+
+        Neighbours come from the same aligned scoring path as query()
+        (_gnn_scores: neighbour-centroid alignment + relation
+        attention), so the two rankings cannot disagree.
+        """
         emb = self._embed([text])
         if getattr(self, "gnn", None) is None:
             return {"embedding": emb[0].tolist(), "neighbours": []}
         q = self.gnn.encode_query(self._gnn_query_input(emb))[0]
-        sims = self.gnn_doc_emb @ q
+        base = {"bm25": self._bm25_scores(text)[None, :],
+                "vector": (emb @ self.doc_emb.T).astype(np.float32)}
+        sims = self._gnn_scores(base, emb, mask_self=False)[0]
+        k = min(5, self.nd)
+        cand = np.argpartition(-sims, k - 1)[:k]
         neighbours = [{"doc_id": self.documents[int(j)].doc_id,
                        "score": round(float(sims[j]), 4)}
-                      for j in np.argsort(-sims)[:5]]
+                      for j in cand[np.argsort(-sims[cand])]]
         return {"embedding": [round(float(x), 6) for x in q],
                 "neighbours": neighbours, "basis": "gnn-inductive"}
 
@@ -850,15 +1202,17 @@ class GraphRetriever:
         rows = seed.shape[0]
         k = int(min(5, self.nd))
         aligned = q.copy()
+        kk = min(k + 1, self.nd)
+        cand = np.argpartition(-seed, kk - 1, axis=1)[:, :kk]
         for i in range(rows):
-            order = np.argsort(-seed[i])
+            order = cand[i][np.argsort(-seed[i][cand[i]])]
             neighbours = [int(j) for j in order
                           if not (mask_self and j == i)][:k]
             if neighbours:
                 weights = np.maximum(seed[i, neighbours], 0) + 1e-6
                 centroid = np.average(self.gnn_doc_emb[neighbours],
                                       axis=0, weights=weights)
-                aligned[i] = q[i] + 0.15 * centroid
+                aligned[i] = q[i] + 1.2 * centroid
         aligned /= np.maximum(np.linalg.norm(aligned, axis=1, keepdims=True), 1e-12)
         scores = (aligned @ self.gnn_doc_emb.T).astype(np.float32)
         rel_emb = getattr(self, "gnn_relation_emb", {}) or {}
@@ -868,7 +1222,7 @@ class GraphRetriever:
             for name, emb in rel_emb.items():
                 r = RELATION_ORDER.index(name)
                 att += alpha[:, r:r + 1] * (aligned @ emb.T)
-            scores = (0.75 * scores + 0.25 * att).astype(np.float32)
+            scores = scores.astype(np.float32)  # attention mix 0 (measured worse)
         if mask_self:
             np.fill_diagonal(scores, -1e9)
         return scores
@@ -883,16 +1237,16 @@ class GraphRetriever:
         scores = np.zeros((q.shape[0], self.nd), dtype=np.float64)
         if self.entity_names and "entity" in off:
             sims = q @ node_emb[off["entity"]:off["entity"] + len(self.entity_names)].T
-            scores += np.maximum(sims, 0) @ self.doc_entity.T.toarray() \
-                if hasattr(self.doc_entity, "toarray") else 0
+            scores += (self.doc_entity @ np.maximum(sims, 0).T).T
         if getattr(self, "person_names", None) and "person" in off:
             sims = q @ node_emb[off["person"]:off["person"] + len(self.person_names)].T
-            scores += np.maximum(sims, 0) @ self.doc_person.T.toarray()
+            scores += (self.doc_person @ np.maximum(sims, 0).T).T
         return scores.astype(np.float32)
 
     def build_features(self, base: dict[str, np.ndarray], query_emb: np.ndarray,
                        spec: dict, *, mask_self: bool) -> tuple[dict[str, np.ndarray], float]:
         """All reranker features for a configuration, for arbitrary query rows."""
+        query_emb = self._text_query_emb(query_emb)
         rank = {k: rank_normalise(v) for k, v in base.items()}
         # GNN is the core signal; BM25/vector/chunk are seed recall and
         # cold-start fallback only.
@@ -917,7 +1271,17 @@ class GraphRetriever:
             seed_scores[name] = expanded
 
         # Pseudo-relevance feedback: pull the query toward its BM25 top-10.
-        top10 = np.argpartition(-base["bm25"], min(10, self.nd) - 1, axis=1)[:, :10]
+        # When masking (evaluation) the query document itself is excluded
+        # from its own expansion set — with nd <= 10 the old code always
+        # included it, leaking the judged document into its own query.
+        bm25_for_prf = base["bm25"]
+        if mask_self and self.nd > 1:
+            bm25_for_prf = base["bm25"].copy()
+            np.fill_diagonal(bm25_for_prf, -np.inf)
+            k_prf = min(10, self.nd - 1)
+        else:
+            k_prf = max(1, min(10, self.nd))
+        top10 = np.argpartition(-bm25_for_prf, k_prf - 1, axis=1)[:, :k_prf]
         expanded_query = normalize(
             (query_emb + 0.5 * np.stack([self.doc_emb[t].mean(axis=0) for t in top10])).astype(np.float32)
         ).astype(np.float32)
@@ -927,7 +1291,8 @@ class GraphRetriever:
         rank["qexp"] = rank_normalise(qexp)
         seed_scores["qexp"] = qexp
 
-        top20 = np.argpartition(-fused, min(20, self.nd) - 1, axis=1)[:, :20]
+        k20 = max(1, min(20, self.nd))
+        top20 = np.argpartition(-fused, k20 - 1, axis=1)[:, :k20]
         masked = np.full_like(fused, -1.0)
         for i in range(fused.shape[0]):
             masked[i, top20[i]] = fused[i, top20[i]]
@@ -971,60 +1336,88 @@ class GraphRetriever:
             if mask_self:
                 np.fill_diagonal(expand, -1e9)
             rank["gnn_expand"] = rank_normalise(expand)
-        # Time decay on the ranking side: every feature for a document is
-        # scaled by its freshness factor, so the combined score inherits
-        # exactly one decay factor (no double-counting across features).
-        decay = self.time_decay_factors().astype(np.float32)
-        if np.any(decay < 1.0):
-            rank = {k: (v * decay[None, :]).astype(np.float32)
-                    for k, v in rank.items()}
+        # No time decay per feature: _combine applies it once to the
+        # positive part of the final score.
         return rank, mean_cos
 
     # --------------------------------------------------------------- search
     def _learn_weights(self, features: dict[str, np.ndarray], queries: np.ndarray,
                        initial: dict[str, float]) -> dict[str, float]:
-        """Coordinate ascent on validation queries; negative weights allowed."""
+        """Coordinate ascent on validation queries; negative weights allowed.
+
+        Each candidate reuses the precomputed sum of the other features
+        and scores all folds from one top-10 pass per combined matrix.
+        """
         keys = list(features)
         weights = {k: float(initial.get(k, 0.3)) for k in keys}
-
-        # Only validation rows are ever combined/scored during weight
-        # search — never the full nd x nd matrix per candidate.
-        sub = {k: features[k][queries] for k in keys}
+        sub = {k: features[k][queries].astype(np.float64) for k in keys}
         sub_relevance = self.relevance[queries]
         positions = np.arange(len(queries))
         folds = [positions[i::4] for i in range(4) if len(positions[i::4])]
+        decay = self.time_decay_factors()
 
-        def objective(w: dict[str, float]) -> float:
-            combined = sum(w[k] * sub[k] for k in keys)
+        def objective(combined: np.ndarray, w: dict[str, float]) -> float:
+            # Same final-score decay as _combine, so weights are learned
+            # for the score that is actually served.
+            if np.any(decay < 1.0):
+                combined = np.where(combined > 0, combined * decay, combined)
+            k = max(1, min(10, combined.shape[1]))
+            top = np.argpartition(-combined, k - 1, axis=1)[:, :k]
+            order = np.argsort(-np.take_along_axis(combined, top, axis=1),
+                               axis=1)
+            top = np.take_along_axis(top, order, axis=1)
+            rel = np.take_along_axis(sub_relevance, top, axis=1)
+            hit5 = rel[:, :5].any(axis=1).astype(np.float64)
+            first = np.where(rel.any(axis=1),
+                             np.argmax(rel, axis=1) + 1, 0)
+            rr = np.where(first > 0, 1.0 / np.maximum(first, 1), 0.0)
             # 4-fold objective: a weight must help across folds, not on
-            # one lucky subset.
-            fold_scores = []
-            for fold in folds:
-                m = retrieval_metrics(combined, fold, sub_relevance)
-                fold_scores.append(m["Hit5"] + 0.3 * m["MRR"])
-            # Tiny L1-style penalty: on a metric plateau, prefer the simpler
-            # weight vector instead of whichever extreme weight came first.
-            return float(np.mean(fold_scores)) - 0.001 * sum(abs(v) for v in w.values())
+            # one lucky subset.  Tiny L1 penalty prefers simpler vectors
+            # on a metric plateau.
+            fold_scores = [hit5[f].mean() + 0.3 * rr[f].mean()
+                           for f in folds]
+            return float(np.mean(fold_scores)) - 0.001 * sum(
+                abs(v) for v in w.values())
 
-        for _ in range(self.config.coordinate_passes):
+        def coordinate_pass(fixed: str | None = None) -> None:
             for key in keys:
+                if key == fixed:
+                    continue
+                rest = sum(weights[k] * sub[k] for k in keys if k != key)
                 best_value, best_weight = -1e18, weights[key]
                 for candidate in WEIGHT_GRID:
-                    value = objective({**weights, key: candidate})
+                    value = objective(rest + candidate * sub[key],
+                                      {**weights, key: candidate})
                     if value > best_value:
                         best_value, best_weight = value, candidate
                 weights[key] = best_weight
+
+        for _ in range(self.config.coordinate_passes):
+            coordinate_pass()
         if getattr(self.config, "gnn_dominant", True) and "gnn" in weights:
-            # Owner's mandate: GNN is the core engine, its weight is the
-            # highest by construction; PPR/APPNP/BM25 are control/fallback.
+            # Owner's mandate: GNN weight highest by construction.  The
+            # clamp is applied inside the optimisation, then the other
+            # weights are refit around the fixed GNN weight — clamping
+            # after the fact would destroy the joint optimum.
             others = [v for k, v in weights.items() if k != "gnn"]
-            weights["gnn"] = max(weights["gnn"],
-                                 (max(others) + 0.5) if others else 0.0, 2.5)
+            floor = max((max(others) + 0.5) if others else 0.0, 2.5)
+            if weights["gnn"] < floor:
+                weights["gnn"] = floor
+                coordinate_pass(fixed="gnn")
         return weights
 
-    @staticmethod
-    def _combine(features: dict[str, np.ndarray], weights: dict[str, float]) -> np.ndarray:
-        return sum(weights.get(k, 0.0) * features[k] for k in features)
+    def _combine(self, features: dict[str, np.ndarray],
+                 weights: dict[str, float]) -> np.ndarray:
+        combined = sum(weights.get(k, 0.0) * features[k] for k in features)
+        # Time decay exactly once, on the positive part of the final
+        # score: decaying individual features double-counted through
+        # propagation, and decaying a negative-weight feature shrank
+        # its penalty for stale documents (rewarding them).
+        decay = self.time_decay_factors().astype(np.float32)
+        if np.any(decay < 1.0):
+            combined = np.where(combined > 0,
+                                combined * decay[None, :], combined)
+        return combined
 
     def _sample_spec(self, rng: random.Random, centre: dict | None) -> tuple[str, dict]:
         roll = rng.random()
@@ -1152,6 +1545,9 @@ class GraphRetriever:
         model = {
             "format": "pgnr-model/v1",
             "protocol": cfg.protocol,
+            # Full training configuration snapshot: query-time inference
+            # restores it instead of guessing defaults.
+            "config": asdict(cfg),
             "spec": best["spec"],
             "weights": best["weights"],
             "graph_stats": self.graph_stats,
@@ -1171,7 +1567,13 @@ class GraphRetriever:
                     if getattr(self, "gnn", None) is not None
                     else {"enabled": False}),
         }
-        return {"model": model, "history": history}
+        result = {"model": model, "history": history}
+        if getattr(self, "gnn", None) is not None:
+            # Persisted by write_run_outputs as gnn_weights.npz so query
+            # loads trained weights instead of retraining from scratch.
+            result["_gnn_params"] = {k: np.array(v)
+                                     for k, v in self.gnn.params.items()}
+        return result
 
     # ---------------------------------------------------------------- query
     def query_features(self, text: str, model: dict) -> tuple[np.ndarray, dict[str, np.ndarray]]:
@@ -1187,23 +1589,28 @@ class GraphRetriever:
         chunk_max = np.full((1, self.nd), -1.0, dtype=np.float32)
         if len(self.chunk_doc):
             np.maximum.at(chunk_max[0], self.chunk_doc, chunk_cos[0])
-        if len(self.entity_idx):
+        if len(self.entity_idx) and self.word_vec is not None:
             doc_ent = getattr(self, "_doc_ent_norm", None)
             if doc_ent is None:  # retriever unpickled from an older cache
-                doc_ent = normalize(
-                    (self.word_vec.transform([d.text for d in self.documents])[:, self.entity_idx] > 0)
-                    .astype(np.float32))
+                doc_ent = normalize(self.doc_entity.astype(np.float32))
                 self._doc_ent_norm = doc_ent
-            query_ent = normalize(
-                (self.word_vec.transform([text])[:, self.entity_idx] > 0).astype(np.float32))
+            q_raw = (self.word_vec.transform([text])[:, self.entity_idx] > 0).astype(np.float32)
+            fold = getattr(self, "_entity_fold", None)
+            if fold is not None:
+                # Alias-merged entities: fold the query through the same
+                # map as the documents, or dimensions mismatch.
+                q_raw = ((q_raw @ fold) > 0).astype(np.float32)
+            query_ent = normalize(q_raw)
             entity = np.asarray((query_ent @ doc_ent.T).todense(), dtype=np.float32)
         else:
             entity = np.zeros((1, self.nd), dtype=np.float32)
+        bm25 = self._bm25_scores(text)[None, :]
+        # Identical common_entity formula to training: BM25-seed
+        # diffusion through doc-doc common-entity similarity.
+        common = (rank_normalise(bm25) @ self.common_entity).astype(np.float32)
         base = {
             "vector": vector, "chunk_max": chunk_max,
-            "bm25": self._bm25_scores(text)[None, :],
-            "entity": entity, "common_entity": entity.copy(),
-            "same_cat": np.zeros((1, self.nd), dtype=np.float32),
+            "bm25": bm25, "entity": entity, "common_entity": common,
         }
         features, _ = self.build_features(base, query_emb, model["spec"], mask_self=False)
         scores = self._combine(features, model["weights"])[0]
@@ -1212,9 +1619,14 @@ class GraphRetriever:
     def query(self, text: str, model: dict, *, top_k: int = 5,
               exclude_doc_id: str | None = None) -> list[dict]:
         """Rank documents for an arbitrary natural-language query."""
+        top_k = max(0, int(top_k))
+        if top_k == 0:
+            return []
         scores, _ = self.query_features(text, model)
+        k = min(self.nd, top_k + (1 if exclude_doc_id else 0))
+        cand = np.argpartition(-scores, k - 1)[:k] if k else []
         results = []
-        for idx in np.argsort(-scores):
+        for idx in cand[np.argsort(-scores[cand])] if k else []:
             doc = self.documents[int(idx)]
             if exclude_doc_id and doc.doc_id == exclude_doc_id:
                 continue
@@ -1228,16 +1640,43 @@ class GraphRetriever:
 
 
 def write_run_outputs(result: dict, out_dir: str | Path) -> dict[str, Path]:
-    """Persist model.json, history.jsonl and a human-readable REPORT.md."""
+    """Persist model.json, history.jsonl, REPORT.md (+ gnn_weights.npz).
+
+    All writes are atomic (temp file + os.replace); numpy scalars in
+    the model/history are serialised via a default converter instead
+    of crashing json.dumps.
+    """
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)
+    model = result["model"]
+    paths: dict[str, Path] = {}
+    params = result.get("_gnn_params")
+    if params:
+        weights_path = out / "gnn_weights.npz"
+        fd, tmp = tempfile.mkstemp(dir=str(out), prefix=".gnn_weights.",
+                                   suffix=".npz")
+        try:
+            with os.fdopen(fd, "wb") as fh:
+                np.savez(fh, **params)
+            os.replace(tmp, weights_path)
+        except BaseException:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            raise
+        model["gnn_weights_path"] = weights_path.name
+        paths["gnn_weights"] = weights_path
     model_path = out / "model.json"
-    model_path.write_text(json.dumps(result["model"], ensure_ascii=False, indent=2), encoding="utf-8")
+    _atomic_write_text(model_path, json.dumps(
+        model, ensure_ascii=False, indent=2, default=_json_default))
+    paths["model"] = model_path
     history_path = out / "history.jsonl"
-    history_path.write_text(
-        "\n".join(json.dumps(r, ensure_ascii=False) for r in result["history"]) + "\n",
-        encoding="utf-8")
-    m = result["model"]
+    _atomic_write_text(history_path, "\n".join(
+        json.dumps(r, ensure_ascii=False, default=_json_default)
+        for r in result["history"]) + "\n")
+    paths["history"] = history_path
+    m = model
     lines = [
         "# PGNR run report", "",
         f"- Protocol: **{m['protocol']}**"
@@ -1259,7 +1698,9 @@ def write_run_outputs(result: dict, out_dir: str | Path) -> dict[str, Path]:
                  f"**{t['P5']}** | **{t['MRR']}** | {t['queries']} |")
     lines += ["", "## Winning configuration", "", "```json",
               json.dumps({"spec": m["spec"], "weights": m["weights"]},
-                         ensure_ascii=False, indent=2), "```", ""]
+                         ensure_ascii=False, indent=2,
+                         default=_json_default), "```", ""]
     report_path = out / "REPORT.md"
-    report_path.write_text("\n".join(lines), encoding="utf-8")
-    return {"model": model_path, "history": history_path, "report": report_path}
+    _atomic_write_text(report_path, "\n".join(lines))
+    paths["report"] = report_path
+    return paths

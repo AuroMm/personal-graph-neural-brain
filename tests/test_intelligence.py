@@ -1,5 +1,6 @@
 """Smarter layer: extraction, dedupe, changes, graph export, deep discovery."""
 
+import json
 import tempfile
 from pathlib import Path
 
@@ -66,6 +67,7 @@ def test_http_api_round_trip():
     from pgnr.http_server import BrainHandler
     with tempfile.TemporaryDirectory() as tmp:
         BrainHandler.brain = _PB([PERSONA], Path(tmp) / "state")
+        BrainHandler.allow_anon = True  # loopback anon opt-in (new auth)
         server = ThreadingHTTPServer(("127.0.0.1", 0), BrainHandler)
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
@@ -102,8 +104,16 @@ def test_github_learning_conditions_and_scoring():
     assert offline["online"] is False
     assert all(r["score"] is None for r in offline["results"])
     with tempfile.TemporaryDirectory() as tmp:
-        note = ingest_repo_note("acme/agent", tmp,
-                                fetcher=lambda u: b"# Agent\nMemory and tools.\n")
+        def _fetcher(u):
+            if "api.github.com" in u:
+                return json.dumps({"full_name": "acme/agent",
+                                   "stargazers_count": 30000,
+                                   "license": {"spdx_id": "MIT"},
+                                   "pushed_at": "2027-01-01T00:00:00Z",
+                                   "description": "agent framework",
+                                   "topics": ["agent"]}).encode()
+            return b"# Agent\nMemory and tools.\n"
+        note = ingest_repo_note("acme/agent", tmp, fetcher=_fetcher)
         assert note.exists() and "Source:" in note.read_text()
 
 

@@ -11,11 +11,11 @@ from __future__ import annotations
 
 import hashlib
 import json
-import math
 import secrets
 import shutil
 import tempfile
 import time
+from datetime import datetime, timezone
 from collections import Counter
 from pathlib import Path
 
@@ -30,12 +30,38 @@ def _now() -> str:
 
 
 def _parse_ts(value: str | None) -> float | None:
-    if not value:
+    """Parse ISO-8601 (offset-aware) or legacy naive timestamps.
+
+    Aware values convert exactly; naive legacy values are read as UTC
+    so a state file moved across timezones/DST does not shift.  (The
+    old local-time mktime parsing also silently failed on the current
+    ISO-8601 state timestamps.)
+    """
+    if not value or not isinstance(value, str):
         return None
     try:
-        return time.mktime(time.strptime(value, _TS))
-    except (ValueError, OverflowError):
-        return None
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        try:
+            parsed = datetime.strptime(value, _TS)
+        except (ValueError, OverflowError):
+            return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.timestamp()
+
+
+def _md_escape(text) -> str:
+    """Escape user/corpus text for Markdown tables and lists.
+
+    Newlines would break table rows; ``|`` breaks columns; raw HTML
+    and link syntax in a note must not become live markup in a
+    shareable report.
+    """
+    out = str(text).replace("\r", " ").replace("\n", " ")
+    return (out.replace("|", "\\|").replace("<", "&lt;")
+            .replace(">", "&gt;").replace("`", "\\`")
+            .replace("[", "\\[").replace("]", "\\]"))
 
 
 def _is_skill_doc(doc) -> bool:
@@ -86,7 +112,8 @@ def scan(brain) -> dict:
                  if c["a"] in active_texts and c["b"] in active_texts] + [
         {"kind": "duplicate", "a": a, "b": b,
          "note": "near-identical facts — merge or forget one"}
-        for a, b in audit["duplicates"]]
+        for a, b in audit["duplicates"]
+        if a in active_texts and b in active_texts]
     decisions = extract_decisions(brain.documents)
     themes = [{"theme": c["entity"], "documents": c["documents"]}
               for c in profile["top_concepts"] if c["documents"] >= 2][:12]
@@ -127,40 +154,40 @@ def _scan_markdown(r: dict) -> str:
              f"去重移除 {r['duplicates_removed']} 篇 · 未闭环事项 {r['open_loops']} 条",
              "", "## 类目分布", "",
              "| 类目 | 文档 | 占比 |", "| --- | ---: | ---: |"]
-    lines += [f"| {c['category']} | {c['documents']} | {c['share']:.0%} |"
+    lines += [f"| {_md_escape(c['category'])} | {c['documents']} | {c['share']:.0%} |"
               for c in r["category_distribution"]]
     lines += ["", "## 稳定偏好（显式事实，非推断）", ""]
     if r["stable_preferences"]:
-        lines += [f"- [{f['kind']}] {f['text']}（置信度 {f['confidence']:.2f}，"
+        lines += [f"- [{f['kind']}] {_md_escape(f['text'])}（置信度 {f['confidence']:.2f}，"
                   f"证据 {f['evidence']} 次{'，稳定' if f['stable'] else ''}）"
                   for f in r["stable_preferences"]]
     else:
         lines.append("- （暂无显式偏好/风格事实——用 remember 或访谈补上）")
     lines += ["", "## 冲突决策（需主人裁决）", ""]
     if r["conflicting_decisions"]:
-        lines += [f"- [{c['kind']}] 「{c['a']}」 vs 「{c['b']}」— {c['note']}"
+        lines += [f"- [{c['kind']}] 「{_md_escape(c['a'])}」 vs 「{_md_escape(c['b'])}」— {_md_escape(c['note'])}"
                   for c in r["conflicting_decisions"]]
     else:
         lines.append("- 未发现相互冲突的现行显式事实。")
     if r.get("superseded_facts"):
         lines += ["", "已被取代的旧事实（历史，不再是现行信念）：", ""]
-        lines += [f"- [{f['kind']}] 「{f['text']}」→「{f['superseded_by_text']}」"
-                  + (f"（{f['reason']}）" if f["reason"] else "")
+        lines += [f"- [{f['kind']}] 「{_md_escape(f['text'])}」→「{_md_escape(f['superseded_by_text'])}」"
+                  + (f"（{_md_escape(f['reason'])}）" if f["reason"] else "")
                   for f in r["superseded_facts"]]
     if r["recorded_decisions"]:
         lines += ["", "已记录的决策（语料原文引用）：", ""]
-        lines += [f"- {d['text']}（{d['doc_id']}）" for d in r["recorded_decisions"]]
+        lines += [f"- {_md_escape(d['text'])}（{_md_escape(d['doc_id'])}）" for d in r["recorded_decisions"]]
     lines += ["", "## 重复主题", ""]
     if r["repeated_themes"]:
         lines.append("语料中反复出现的概念：" + "、".join(
-            f"{t['theme']}（{t['documents']} 篇）" for t in r["repeated_themes"]))
+            f"{_md_escape(t['theme'])}（{t['documents']} 篇）" for t in r["repeated_themes"]))
     if r["repeated_query_topics"]:
         lines.append("反复被问到的主题：" + "、".join(
-            f"{t['topic']}（{t['count']} 次）" for t in r["repeated_query_topics"]))
+            f"{_md_escape(t['topic'])}（{t['count']} 次）" for t in r["repeated_query_topics"]))
     if not r["repeated_themes"] and not r["repeated_query_topics"]:
         lines.append("- 暂无明显重复主题。")
     if m["next_steps"]:
-        lines += ["", "## 下一步", ""] + [f"- {s}" for s in m["next_steps"]]
+        lines += ["", "## 下一步", ""] + [f"- {_md_escape(s)}" for s in m["next_steps"]]
     lines += ["", "> 本报告引用了显式偏好原文，分享前请先过目；"
               "推断信号不在此列。", ""]
     return "\n".join(lines)
@@ -170,17 +197,21 @@ def _scan_markdown(r: dict) -> str:
 def _maturity_with(brain, *, facts: int, feedback: int) -> float:
     """Maturity score as if only *facts*/*feedback* had happened yet.
 
-    Mirrors PersonalBrain._maturity's formula; corpus parts are held at
-    today's values because historical corpus size is not recorded — the
-    growth report says so instead of pretending otherwise.
+    Reuses PersonalBrain._maturity itself (single source of truth for
+    the formula) by temporarily presenting the historical counts;
+    corpus parts stay at today's values because historical corpus size
+    is not recorded — the growth report says so.
     """
-    docs = brain.retriever.nd
-    links = brain.retriever.graph_stats["fact_pairs_total"]
-    parts = (min(35.0, 35.0 * math.log1p(docs) / math.log1p(1000))
-             + min(20.0, 20.0 * math.log1p(links) / math.log1p(500))
-             + min(30.0, 30.0 * math.log1p(feedback) / math.log1p(200))
-             + min(15.0, 15.0 * math.log1p(facts) / math.log1p(30)))
-    return round(parts, 1)
+    state = brain.state
+    saved_interactions = state.get("interactions")
+    saved_facts = state.get("facts")
+    try:
+        state["interactions"] = feedback
+        state["facts"] = list(saved_facts or [])[:facts]
+        return brain._maturity()["score"]
+    finally:
+        state["interactions"] = saved_interactions
+        state["facts"] = saved_facts
 
 
 def growth(brain, *, days: int = 30) -> dict:
@@ -189,21 +220,37 @@ def growth(brain, *, days: int = 30) -> dict:
     With no history before the window (a young brain), this honestly
     reports a baseline period instead of inventing a comparison.
     """
+    if not isinstance(days, int) or days <= 0:
+        raise ValueError("days must be a positive integer")
     now = time.time()
     cutoff = now - days * 86400
     facts = brain.state["facts"]
     feedback = brain.state["feedback"]
-    facts_new = [f for f in facts if (_parse_ts(f.get("created_at")) or 0) >= cutoff]
-    facts_before = len(facts) - len(facts_new)
-    feedback_new = [e for e in feedback if (_parse_ts(e.get("ts")) or 0) >= cutoff]
+    # Missing/unparseable timestamps are unknown-time, never silently
+    # counted as new (with a huge window, 0 >= cutoff used to do that).
+    facts_new = [f for f in facts
+                 if (ts := _parse_ts(f.get("created_at"))) is not None
+                 and ts >= cutoff]
+    facts_unknown_time = sum(
+        1 for f in facts if _parse_ts(f.get("created_at")) is None)
+    facts_before = len(facts) - len(facts_new) - facts_unknown_time
+    feedback_new = [e for e in feedback
+                    if (ts := _parse_ts(e.get("ts"))) is not None
+                    and ts >= cutoff]
+    feedback_before = sum(
+        1 for e in feedback
+        if (ts := _parse_ts(e.get("ts"))) is not None and ts < cutoff)
     interactions = brain.state["interactions"]
-    interactions_before = max(0, interactions - len(feedback_new))
+    # Interactions and feedback events are different counters; deriving
+    # one from the other fabricates history.  Report feedback-before
+    # (measured) and leave interactions-before unknown (None).
+    interactions_before = None
     created = _parse_ts(brain.state.get("created_at"))
-    baseline = (facts_before == 0 and interactions_before == 0
+    baseline = (facts_before == 0 and feedback_before == 0
                 and (created is None or created >= cutoff))
     maturity_now = brain._maturity()["score"]
     maturity_then = _maturity_with(brain, facts=facts_before,
-                                   feedback=interactions_before)
+                                   feedback=feedback_before)
     recent = [{"ts": e["ts"], "action": e["action"], "detail": e["detail"]}
               for e in reversed(brain.state.get("audit_log", [])[-10:])]
     report = {
@@ -214,6 +261,8 @@ def growth(brain, *, days: int = 30) -> dict:
         "new_fact_texts": [f["text"] for f in facts_new][:20],
         "facts_total": len(facts), "facts_before_window": facts_before,
         "feedback_in_window": len(feedback_new),
+        "feedback_before_window": feedback_before,
+        "facts_unknown_time": facts_unknown_time,
         "interactions_total": interactions,
         "interactions_before_window": interactions_before,
         "maturity_now": maturity_now,
@@ -243,10 +292,10 @@ def _growth_markdown(r: dict) -> str:
               f"- 成熟度：{r['maturity_then']} → {r['maturity_now']}"
               f"（{r['maturity_delta']:+.1f}）", ""]
     if r["new_fact_texts"]:
-        lines += ["## 本期新事实", ""] + [f"- {t}" for t in r["new_fact_texts"]] + [""]
+        lines += ["## 本期新事实", ""] + [f"- {_md_escape(t)}" for t in r["new_fact_texts"]] + [""]
     lines += ["## 最近事件", ""]
     if r["recent_events"]:
-        lines += [f"- {e['ts']} [{e['action']}] {e['detail']}"
+        lines += [f"- {_md_escape(e['ts'])} [{_md_escape(e['action'])}] {_md_escape(e['detail'])}"
                   for e in r["recent_events"]]
     else:
         lines.append("- （暂无事件记录）")
@@ -262,22 +311,46 @@ _SECTIONS = (("projects", "项目", ("project", "goal")),
              ("background", "背景", ("fact", "person")))
 
 
-def _supporting_doc(brain, text: str, doc_tokens: list[set]) -> str | None:
+_SUPPORT_STOPWORDS = {
+    "the", "and", "for", "with", "that", "this", "from", "are", "was",
+    "were", "has", "have", "not", "but", "all", "can", "will", "one",
+    "two", "per", "via", "its", "it", "in", "on", "of", "to", "is",
+    "be", "or", "as", "at", "an",
+    "的是", "是了", "我们", "你们", "他们", "这个", "那个", "一个",
+    "没有", "可以", "就是", "也是", "进行", "通过", "以及", "或者",
+    "如果", "因为", "所以", "但是", "然后", "什么", "怎么",
+}
+
+
+def _support_terms(text: str) -> set:
+    # Drop CJK trigrams (they triple-count one word) and stopwords, so
+    # overlap counts distinct roots, not n-gram echoes.
+    return {t for t in tokenise(text)
+            if t not in _SUPPORT_STOPWORDS
+            and not (len(t) == 3 and "\u4e00" <= t[0] <= "\u9fff")}
+
+
+def _supporting_doc(brain, text: str, inverted: dict) -> str | None:
     """Best corpus doc sharing vocabulary with a fact, or None.
 
-    Cited as supporting evidence only — the fact itself, with its id and
-    provenance, remains the primary evidence.
+    Cited as supporting evidence only — the fact itself, with its id
+    and provenance, remains the primary evidence.  Uses an inverted
+    index (term -> doc positions) instead of scanning every document
+    per fact, and requires a meaningful share of the fact's terms.
     """
-    terms = set(tokenise(text))
+    terms = _support_terms(text)
     if not terms:
         return None
-    best, best_overlap = None, 0
-    for doc, tokens in zip(brain.documents, doc_tokens):
-        overlap = len(terms & tokens)
-        if overlap > best_overlap:
-            best, best_overlap = doc.doc_id, overlap
-    if best_overlap >= 2 or (best_overlap == 1 and len(terms) <= 3):
-        return best
+    overlap: Counter = Counter()
+    for term in terms:
+        for pos in inverted.get(term, ()):
+            overlap[pos] += 1
+    if not overlap:
+        return None
+    pos, best_overlap = overlap.most_common(1)[0]
+    needed = 1 if len(terms) <= 3 else max(2, -(-len(terms) // 5))
+    if best_overlap >= needed:
+        return brain.documents[pos].doc_id
     return None
 
 
@@ -288,14 +361,16 @@ def owner_model(brain) -> dict:
     affinity inferences follow, explicitly labelled 推断.  Where there is
     no evidence (e.g. voice with no style facts) it says so.
     """
-    doc_tokens = [set(tokenise(d.title + " " + " ".join(d.headings)
-                               + " " + d.text[:2000]))
-                  for d in brain.documents]
+    inverted: dict[str, list[int]] = {}
+    for pos, d in enumerate(brain.documents):
+        for term in _support_terms(d.title + " " + " ".join(d.headings)
+                                   + " " + d.text[:2000]):
+            inverted.setdefault(term, []).append(pos)
     sections: dict[str, list[dict]] = {key: [] for key, _, _ in _SECTIONS}
     kind_to_section = {kind: key for key, _, kinds in _SECTIONS for kind in kinds}
     for fact in sorted(_active_facts(brain),
                        key=lambda f: (-f["evidence"], -f["confidence"])):
-        support = _supporting_doc(brain, fact["text"], doc_tokens)
+        support = _supporting_doc(brain, fact["text"], inverted)
         sections[kind_to_section[fact["kind"]]].append({
             "text": fact["text"], "confidence": fact["confidence"],
             "inferred": False, "basis": f"显式事实（来源 {fact['source']}，"
@@ -313,12 +388,24 @@ def owner_model(brain) -> dict:
                     if any(k in c["category"].lower()
                            for k in ("project", "项目", "work", "工作"))
                     and c["documents"] >= 2]
-    for cat in (project_cats or distribution[:1]):
-        sections["projects"].append({
-            "text": f"材料重心包含「{cat['category']}」"
+    if project_cats:
+        for cat in project_cats:
+            sections["projects"].append({
+                "text": f"材料重心包含「{cat['category']}」"
+                        f"（{cat['documents']} 篇，占 {cat['share']:.0%}）",
+                "confidence": round(min(0.75, 0.4 + cat["share"]), 2),
+                "inferred": True, "basis": "类目分布推断",
+                "evidence_fact_id": None,
+                "evidence_doc_ids": category_evidence(cat["category"])})
+    elif distribution:
+        # No project/work category: the biggest category is background
+        # context, not a project.  Never relabel inbox/daily as 项目.
+        cat = distribution[0]
+        sections["background"].append({
+            "text": f"未识别到明确项目目录；材料重心为「{cat['category']}」"
                     f"（{cat['documents']} 篇，占 {cat['share']:.0%}）",
-            "confidence": round(min(0.75, 0.4 + cat["share"]), 2),
-            "inferred": True, "basis": "类目分布推断",
+            "confidence": round(min(0.6, 0.3 + cat["share"]), 2),
+            "inferred": True, "basis": "类目分布推断（非项目类目）",
             "evidence_fact_id": None,
             "evidence_doc_ids": category_evidence(cat["category"])})
     feedback_count = len(brain.state["feedback"])
@@ -326,9 +413,11 @@ def owner_model(brain) -> dict:
                                key=lambda kv: -kv[1]):
         if abs(value) < 0.05:
             continue
-        key = "preferences" if value > 0 else "constraints"
-        verb = "偏好" if value > 0 else "回避"
-        sections[key].append({
+        # Negative affinity only means retrieval feedback down-weighted
+        # the category; it is not a 禁忌.  Constraints come from
+        # explicit constraint facts only.
+        verb = "偏好" if value > 0 else "检索降权"
+        sections["preferences"].append({
             "text": f"{verb}「{label}」类材料（亲和度 {value:+.2f}）",
             "confidence": round(min(0.8, 0.5 + abs(value) / 4), 2),
             "inferred": True,
@@ -360,9 +449,9 @@ def _owner_markdown(r: dict) -> str:
                 [f"fact:{item['evidence_fact_id']}"]
                 if item["evidence_fact_id"] else ["无"])
             lines.append(
-                f"- {item['text']}（置信度 {item['confidence']:.2f}；"
-                f"{'推断' if item['inferred'] else '显式'}；{item['basis']}；"
-                f"证据：{', '.join(evidence)}）")
+                f"- {_md_escape(item['text'])}（置信度 {item['confidence']:.2f}；"
+                f"{'推断' if item['inferred'] else '显式'}；{_md_escape(item['basis'])}；"
+                f"证据：{', '.join(_md_escape(e) for e in evidence)}）")
         lines.append("")
     return "\n".join(lines)
 
@@ -373,17 +462,23 @@ def doctor_e2e(brain, *, keep: bool = False) -> dict:
 
     Writes a probe memory into a throwaway brain over the real sources
     plus a probe document, then verifies rank recall, context-pack
-    citation, learn write-back, forget, and disappearance.  The real
-    brain's state file is hashed before/after to prove it was untouched.
+    citation, learn write-back, forget (verified on disk), and
+    disappearance.  Every file in the real state directory is hashed
+    before/after to prove none was touched.  Corpora over 60 documents
+    are sampled (stratified by label) so doctor does not retrain the
+    full brain; the report states the sampled size.
     """
     from .personal import PersonalBrain  # lazy: avoid import cycle
 
-    def state_hash() -> str | None:
-        path = brain._state_path
-        return (hashlib.sha1(path.read_bytes()).hexdigest()
-                if path.exists() else None)
+    def state_snapshot() -> dict:
+        root = Path(brain.state_dir)
+        if not root.exists():
+            return {}
+        return {str(f.relative_to(root)):
+                hashlib.sha1(f.read_bytes()).hexdigest()
+                for f in sorted(root.rglob("*")) if f.is_file()}
 
-    real_hash_before = state_hash()
+    real_snapshot_before = state_snapshot()
     token = f"pgnrprobe{secrets.token_hex(4)}"
     tmp = Path(tempfile.mkdtemp(prefix="pgnr-doctor-"))
     steps: list[dict] = []
@@ -394,6 +489,7 @@ def doctor_e2e(brain, *, keep: bool = False) -> dict:
 
     probe_brain = None
     probe_doc_id = None
+    sampled = None
     try:
         probe_dir = tmp / "probe"
         probe_dir.mkdir()
@@ -408,14 +504,43 @@ def doctor_e2e(brain, *, keep: bool = False) -> dict:
                 f"# {topic}\n\nNotes about {topic}, unrelated to the probe, "
                 "kept as ranking distractors for the doctor self-check.\n",
                 encoding="utf-8")
+        sources = [*brain.sources, str(probe_dir)]
+        if len(brain.documents) > 60:
+            # Stratified sample written to the temp dir: full retraining
+            # a thousand-document brain makes doctor time out.
+            by_label: dict[str, list] = {}
+            for d in brain.documents:
+                by_label.setdefault(d.label, []).append(d)
+            chosen, round_no = [], 0
+            while len(chosen) < 60:
+                progressed = False
+                for label in sorted(by_label):
+                    if round_no < len(by_label[label]) and len(chosen) < 60:
+                        chosen.append(by_label[label][round_no])
+                        progressed = True
+                if not progressed:
+                    break
+                round_no += 1
+            sample_dir = tmp / "sample"
+            for d in chosen:
+                rel = Path(d.doc_id)
+                if rel.suffix != ".md":
+                    rel = rel.with_suffix(".md")
+                target = sample_dir / rel
+                target.parent.mkdir(parents=True, exist_ok=True)
+                if not target.exists():
+                    target.write_text(d.text, encoding="utf-8")
+            sampled = len(chosen)
+            sources = [str(sample_dir), str(probe_dir)]
         try:
-            probe_brain = PersonalBrain([*brain.sources, str(probe_dir)],
-                                        tmp / "state")
+            probe_brain = PersonalBrain(sources, tmp / "state")
             fact = probe_brain.remember(
                 f"doctor probe preference {token}: answer with evidence first",
                 kind="preference", source="doctor-e2e")
+            # Locate by the unique probe token, not the file name: the
+            # real corpus may contain its own doctor-probe.md.
             probe_doc_id = next(d.doc_id for d in probe_brain.documents
-                                if d.doc_id.endswith("doctor-probe.md"))
+                                if token in d.text)
             record("write test memory",
                    (tmp / "state" / "brain_state.json").exists()
                    and fact["id"] in {f["id"] for f in probe_brain.state["facts"]},
@@ -457,11 +582,24 @@ def doctor_e2e(brain, *, keep: bool = False) -> dict:
                 residual = probe_brain.verify_forget(token)
                 in_profile = token in json.dumps(
                     probe_brain.profile()["explicit_memory"], ensure_ascii=False)
+                # Verify on disk, not only in memory: the forgotten
+                # token must be gone from persisted facts/affinities.
+                on_disk = json.loads((tmp / "state" / "brain_state.json")
+                                     .read_text(encoding="utf-8"))
+                disk_clean = (
+                    token not in json.dumps(on_disk.get("facts", []),
+                                            ensure_ascii=False)
+                    and not any(token in str(k) for k in
+                                on_disk.get("entity_affinity", {}))
+                    and not any(token in str(k) for k in
+                                on_disk.get("category_affinity", {})))
                 record("confirm disappearance",
-                       residual["learned_residual_total"] == 0 and not in_profile,
+                       residual["learned_residual_total"] == 0
+                       and not in_profile and disk_clean,
                        f"learned_residual_total="
                        f"{residual['learned_residual_total']}, "
-                       f"in explicit memory: {in_profile}")
+                       f"in explicit memory: {in_profile}, "
+                       f"on disk clean: {disk_clean}")
             except Exception as exc:  # noqa: BLE001
                 record("forget", False, repr(exc))
                 record("confirm disappearance", False, "not run: forget failed")
@@ -470,9 +608,10 @@ def doctor_e2e(brain, *, keep: bool = False) -> dict:
                          "learn write-back", "forget", "confirm disappearance"):
                 record(step, False, "not run: probe brain failed to start")
 
-        record("real brain untouched", state_hash() == real_hash_before,
-               "real state file hash unchanged" if state_hash() == real_hash_before
-               else "real state file CHANGED during doctor e2e")
+        untouched = state_snapshot() == real_snapshot_before
+        record("real brain untouched", untouched,
+               "all real state files unchanged" if untouched
+               else "real state files CHANGED during doctor e2e")
     finally:
         if not keep:
             shutil.rmtree(tmp, ignore_errors=True)
@@ -480,11 +619,17 @@ def doctor_e2e(brain, *, keep: bool = False) -> dict:
     report = {"ok": all(s["ok"] for s in steps), "steps": steps,
               "isolated_state": str(tmp / "state"),
               "isolated_state_kept": keep,
-              "note": "probe ran on a temporary state over the real sources "
-                      "plus a probe document; the real brain was not written"}
+              "sampled_documents": sampled,
+              "note": ("probe ran on a temporary state over a stratified "
+                       f"sample of {sampled} documents plus a probe "
+                       "document; the real brain was not written"
+                       if sampled else
+                       "probe ran on a temporary state over the real "
+                       "sources plus a probe document; the real brain "
+                       "was not written")}
     report["markdown"] = "\n".join(
         ["# Doctor 端到端自检", ""]
-        + [f"- {'PASS' if s['ok'] else 'FAIL'} {s['step']} — {s['detail']}"
+        + [f"- {'PASS' if s['ok'] else 'FAIL'} {s['step']} — {_md_escape(s['detail'])}"
            for s in steps]
         + ["", f"> {report['note']}", ""])
     return report

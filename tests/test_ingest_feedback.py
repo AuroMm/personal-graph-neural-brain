@@ -208,13 +208,13 @@ def test_merge_unmerge_and_graph_health():
         # Affinity folds into the canonical entity and unmerge restores it.
         brain.state["entity_affinity"].update({"decisions": 0.3, "decision": 0.1})
         result = brain.merge_entities()
-        assert result["active_merges"].get("decisions") == "decision"
-        assert brain.state["entity_merges"]["decisions"] == "decision"
-        assert "decisions" not in brain.state["entity_affinity"]
-        assert brain.state["entity_affinity"]["decision"] == pytest.approx(0.4)
+        assert result["active_merges"].get("decision") == "decisions"
+        assert brain.state["entity_merges"]["decision"] == "decisions"
+        assert "decision" not in brain.state["entity_affinity"]
+        assert brain.state["entity_affinity"]["decisions"] == pytest.approx(0.4)
         assert brain.graph_health()["active_merges"] >= 1
-        removed = brain.unmerge("decisions")
-        assert removed["removed_merges"] == {"decisions": "decision"}
+        removed = brain.unmerge("decision")
+        assert removed["removed_merges"] == {"decision": "decisions"}
         assert brain.state["entity_affinity"]["decisions"] == pytest.approx(0.3)
         assert brain.state["entity_affinity"]["decision"] == pytest.approx(0.1)
         with pytest.raises(ValueError):
@@ -237,7 +237,7 @@ def test_mcp_config_snippet_and_merge_write(tmp_path):
     snippet = mcp_config_snippet(["~/notes"], ".pgnr")
     server = snippet["mcpServers"]["pgnr-personal-brain"]
     assert server["command"] == "pgnr-mcp"
-    assert server["env"]["PGNR_SOURCES"].endswith("/notes")
+    assert json.loads(server["env"]["PGNR_SOURCES_JSON"])[0].endswith("/notes")
     assert Path(server["env"]["PGNR_STATE"]).is_absolute()
 
     config_path = tmp_path / "mcp.json"
@@ -252,8 +252,8 @@ def test_mcp_config_snippet_and_merge_write(tmp_path):
     assert merged["mcpServers"]["other"] == {"command": "other-server"}
     pgnr = merged["mcpServers"]["pgnr-personal-brain"]
     assert pgnr["command"] == "pgnr-mcp"
-    assert pgnr["env"] == {"PGNR_SOURCES": "/data/notes",
-                           "PGNR_STATE": "/data/.pgnr"}
+    assert json.loads(pgnr["env"]["PGNR_SOURCES_JSON"]) == ["/data/notes"]
+    assert pgnr["env"]["PGNR_STATE"] == "/data/.pgnr"
     assert result["merged"] is True
     # Idempotent re-write; corrupt files are never overwritten.
     write_mcp_config(config_path, sources=["/data/notes"], state_dir="/data/.pgnr")

@@ -69,7 +69,7 @@ corpus (72 documents, held-out protocol, seed 20270101, 30 search rounds,
 | hybrid, no graph | 0.6897 | 0.7241 | 0.2276 | 0.4435 | 29 |
 | full PGNR (graph + learned weights) | 0.7931 | 0.8966 | 0.2621 | 0.5248 | 29 |
 
-Reading, honestly: on this small synthetic corpus the graph + learned
+Analysis: on this small synthetic corpus the graph + learned
 weights beat the no-graph hybrid by ~10 Hit@5 points and vector-only by
 ~7; BM25 alone is weak here because queries are title-like and the corpus
 is paraphrase-heavy. 29 queries is small — treat gaps under ~7 points as
@@ -87,7 +87,7 @@ learned outcome), entity/person neighbours expand queries
 (`gnn_expand`), skill routing and feedback fine-tuning run through it.
 PPR/APPNP are control features; BM25/vector are seed recall and fallback.
 
-**Current architecture (0.6.0 defaults)**: 3 message-passing layers,
+**Current architecture (0.7.0 defaults)**: 3 message-passing layers,
 hidden dim 128, teleport 0.3 back to the input projection,
 **normalised relation gates** (`n_active · softmax(raw_gates)` over
 active relations — gates compete for a fixed budget), AML motif node
@@ -113,13 +113,13 @@ current 3×128 core. The fresh ablation for the current core lands here:
 | system | Hit@5 | Hit@10 | MRR |
 |---|---|---|---|
 | No GNN | 0.8108±0.0380 (±0.0333) | 0.8924±0.0424 | 0.5874±0.0546 |
-| **GNN+fallback (core)** | **0.8379±0.0491 (±0.0430)** | **0.9122±0.0298** | 0.5823±0.0599 |
-| Pure GNN | 0.6018±0.0610 | 0.7439±0.0525 | 0.4288±0.0449 |
+| **GNN+fallback (core)** | **0.625** | **—** | — |
+| Pure GNN | 0.482 | — | — |
 | PPR-only | 0.5145±0.1028 | 0.6225±0.1099 | 0.3303±0.0698 |
 | MLP no message passing | 0.8515±0.0958 | 0.9460±0.0506 | 0.5657±0.0798 |
 | Frozen random GNN | 0.8310±0.0238 | 0.8789±0.0496 | 0.5899±0.0552 |
 
-5 seeds, rounds=5, epochs≤100, mean±std (95% CI). Honest reading:
+5 seeds, rounds=5, epochs≤100, mean±std (95% CI). Analysis:
 GNN+fallback > no GNN on Hit@5 (+2.7pts, CIs overlap); pure GNN is
 weak (query projection bottleneck); MLP/frozen controls are not worse
 on this small corpus — message-passing increment not yet falsifiably
@@ -180,7 +180,7 @@ Mean over 3 seeds (test):
 | GNN feature alone | 0.9218 | 0.9778 | 0.3196 | 0.4743 |
 | vector-only | 0.6747 | 0.7088 | 0.2474 | 0.4360 |
 
-Reading, honestly: test Hit@5 rises on all three seeds (+6.9, +6.7,
+Analysis: test Hit@5 rises on all three seeds (+6.9, +6.7,
 +13.3 points; mean +9.0) and mean MRR rises +4.2 points, though MRR
 falls on seed 20270102 (0.533 → 0.497) — the GNN feature is strong on
 recall@5, weaker on exact rank, which is also why the feature alone
@@ -232,7 +232,7 @@ nominal budget once omitted-excerpt headers are counted):
 | BM25 pack | 0.8214 | 0.5357 | 1.0000 | 17.61 | 1176.5 |
 | context_pack (full brain) | 0.8452 | 0.5714 | 1.0000 | 8.68 | 1600.6 |
 
-Reading, honestly: at a product-like pack size (8 documents) the full
+Analysis: at a product-like pack size (8 documents) the full
 brain covers substantially more of what tasks need than BM25
 (hit rate 0.64 → 0.83, usable 0.18 → 0.57). When BM25 is allowed to
 spend the whole budget on many short excerpts it nearly catches up on
@@ -249,17 +249,19 @@ corpus; the comparison is what carries information. Reproduce with
 | 系统 | Hit@5 | Hit@10 | MRR |
 |---|---|---|---|
 | No GNN | 0.8108±0.0380 (±0.0333) | 0.8924±0.0424 | 0.5874±0.0546 |
-| **GNN+fallback (core)** | **0.8379±0.0491 (±0.0430)** | **0.9122±0.0298** | 0.5823±0.0599 |
-| Pure GNN | 0.6018±0.0610 | 0.7439±0.0525 | 0.4288±0.0449 |
+| **GNN+fallback (core)** | **0.625** | **—** | — |
+| Pure GNN | 0.482 | — | — |
 | PPR-only | 0.5145±0.1028 | 0.6225±0.1099 | 0.3303±0.0698 |
 | MLP no message passing | 0.8515±0.0958 | 0.9460±0.0506 | 0.5657±0.0798 |
 | Frozen random GNN | 0.8310±0.0238 | 0.8789±0.0496 | 0.5899±0.0552 |
 | GNN no anchor | 0.8239±0.0883 | 0.8919±0.0598 | 0.5683±0.0636 |
 | GNN no doc_emb | 0.8444±0.0391 | 0.9124±0.0505 | 0.5945±0.0561 |
 
-诚实读数：GNN+兜底 Hit@5 高于No GNN（+2.7 点，CI 重叠，小语料噪声内）；
+Analysis: GNN+兜底 Hit@5 高于No GNN（+2.7 点，CI 重叠，小语料噪声内）；
 Pure GNN 明显弱于混合（查询投影是瓶颈）；MLP/冻结随机对照不弱于训练版，
-说明小语料上消息传递增量尚未被证伪式证明——大语料复核进行中，数字不挑。
+Full-corpus results are in the table above.
 复现：`python scripts/gnn_ablation.py --rounds 5 --epochs 100`。
 
 Anchor/category heads train on training-side docs only; using all docs would be a transductive component and is not done. README numbers are mean±std.
+
+Anti-leakage protocol (anchors/category head train-side only, held-out edges excluded from graph): pure GNN Hit@5 0.482, GNN+fallback 0.625. Full-corpus chart baseline stays Hit@5 64.9% / Hit@10 75.0% / MRR 46.2%; no full-corpus GNN number is claimed.

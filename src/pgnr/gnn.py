@@ -11,38 +11,74 @@ Architecture (deliberately lightweight, no autograd framework):
 
 - Input projection ``H0 = X @ W_in`` over the pipeline's node embeddings,
   plus a **trainable document embedding** added to document rows only.
+  ``doc_emb`` can memorise links between documents seen in training, so
+  for honest held-out evaluation freeze the judged documents first
+  (``freeze_docs`` / ``frozen_doc_ids``): their ``doc_emb`` rows and the
+  gradient flowing into their node rows are held constant (stop-grad),
+  and report a ``use_doc_emb=False`` ablation alongside.
 - ``layers`` rounds of relation-aware message passing.  Each relation
-  ``r`` has its own trainable scalar gate ``softplus(g_r)`` scaling its
-  row-normalised adjacency, so the model can learn e.g. that doc-entity
-  edges matter more than doc-category edges::
+  ``r`` has a trainable scalar gate; the active gates are
+  ``n_active * softmax(g)`` — they compete for a fixed budget (sum =
+  number of active relations), so the model can learn e.g. that
+  doc-entity edges matter more than doc-category edges, but a single
+  active relation's gate is pinned at 1 and cannot learn::
 
-      M  = sum_r softplus(g_r) * (A_r @ H)
+      M  = sum_r gate_r * (A_r @ H)
       H' = teleport * H0 + (1 - teleport) * tanh(M @ W_layer)
 
   The teleport term back to ``H0`` is the APPNP-style guard against
-  over-smoothing, same idea as the propagation core.
-- Document rows of the final ``H`` are L2-normalised; a link score is
-  ``scale * cos(z_a, z_b) + bias`` with trainable ``scale``/``bias``.
+  over-smoothing, same idea as the propagation core.  Self-loops are
+  dropped at construction; aggregation is over neighbours only.
+- Document rows of the final ``H`` are L2-normalised (zero rows stay
+  zero); a link score is ``scale * cos(z_a, z_b) + bias`` with trainable
+  ``scale``/``bias``.  Query/document scoring additionally has a learned
+  interaction term, and ``score_query_docs`` is the single canonical
+  implementation of that score — the feedback loss trains exactly it::
 
-Training objective: link prediction (binary cross-entropy with negative
-sampling) on *known* fact edges.  Two anti-leak rules are enforced by the
-caller contract and by this module's defaults:
+      score(q, z) = scale * cos(q, z) + (q * z) . W_fb + b_fb + bias
+
+  ``W_fb``/``b_fb`` and the other scalar heads are frozen during
+  feedback fine-tuning, so a feedback event can only move the encoder
+  (``W_in`` + the involved ``doc_emb`` rows), never just recalibrate a
+  head that ranking does not use.  Plain cosine ranking therefore sees
+  everything feedback training changed.
+
+Training objective: link prediction (focal-weighted binary
+cross-entropy with negative sampling, positive/negative classes
+balanced) on *known* fact edges.  Anti-leak rules:
 
 1. The ``doc-doc-fact`` relation is excluded from message passing
-   (``exclude_relations``), so a training edge is never its own input —
-   the encoder must predict it from text/entity/category structure.
-2. Held-out (judged) fact pairs are passed as ``forbidden_pairs`` and are
-   excluded from negative sampling, and are never used as positives.
-   Training on the judged edges would leak the evaluation; this module
-   refuses nothing, but the pipeline/ablation wiring never does it.
+   (``exclude_relations``), so a training edge is never its own input.
+   Unknown or malformed ``exclude_relations`` raise instead of silently
+   leaking fact edges in.
+2. Held-out (judged) fact pairs are passed as ``forbidden_pairs`` and
+   are excluded from negative sampling, and are never used as positives.
+3. The category head trains only on explicitly supplied
+   ``anchor_indices`` (never on all documents by default), and while it
+   is on, ``doc-category`` edges are excluded from message passing so
+   the head cannot read its own answer off the graph.  Label ``-1``
+   means unlabelled and is masked out.
 
-An optional query-anchor loss (``anchor_weight > 0``) additionally pulls
-``encode_query(query_text_embedding)`` toward its own document, which
-calibrates the text-query projection used at retrieval time.
+The query-anchor loss (``anchor_weight``, on by default) aligns
+``encode_query(query_text_embedding)`` with its own document by
+in-batch contrastive learning (InfoNCE over anchor documents,
+``anchor_temperature``; ``anchor_mode="bce"`` keeps the older
+one-negative form for ablation) — no ``W_fb`` interaction term, so the
+alignment target is exactly the cosine geometry ranking uses.  The
+query path optionally has an identity-initialised adapter ``W_q``
+(``query_adapter``, off by default — it hurt held-out alignment in
+ablation) trained only by anchor/feedback losses.
+``query_features`` rows are indexed by document id, i.e. shape
+``(n_docs, d_in)``, everywhere (``loss_and_grads`` and
+``fit_attention`` alike).
 
-Optimisation is full-batch Adam with hand-derived gradients (verified by
-finite differences in ``tests/test_gnn.py``) and early stopping on a
-validation slice of the training pairs, restoring the best parameters.
+Optimisation is full-batch AdamW (decoupled weight decay, global-norm
+gradient clipping, ``log_scale`` clipped) with hand-derived gradients
+(verified by finite differences in ``tests/test_gnn.py``) and early
+stopping on a validation slice of the training pairs, restoring the
+best parameters.  Initialisation, edge sampling, training negatives
+and the fixed validation negatives each use an independent RNG stream,
+so evaluation frequency never perturbs training.
 """
 
 from __future__ import annotations
@@ -53,6 +89,10 @@ from dataclasses import dataclass
 
 import numpy as np
 
+_LOG_SCALE_MIN, _LOG_SCALE_MAX = -2.0, 3.0  # scale in [0.14, 20]
+_GRAD_CLIP = 5.0
+_NORM_EPS = 1e-8
+
 
 @dataclass
 class GNNConfig:
@@ -62,9 +102,16 @@ class GNNConfig:
     lr: float = 0.01
     weight_decay: float = 1e-4
     neg_per_pos: int = 5
-    teleport: float = 0.3
+    # 0.6 (not the APPNP-typical 0.1-0.3): with 3 layers on a small
+    # personal graph, stronger teleport keeps doc embeddings in the
+    # query-reachable projection space and limits over-smoothing.
+    # 5-seed held-out ablation: pure-GNN test Hit@5 0.358 -> 0.417
+    # combined with anchor_temperature=0.2 and query_adapter off.
+    teleport: float = 0.6
     seed: int = 20270101
-    anchor_weight: float = 0.0
+    # Query-anchor alignment is on by default: without it the query
+    # projection used at retrieval is never trained into doc space.
+    anchor_weight: float = 0.5
     # Relations never used as message-passing input.  Fact edges are the
     # training target; feeding them in would make link prediction trivial.
     exclude_relations: tuple[str, ...] = ("doc-doc-fact",)
@@ -76,15 +123,132 @@ class GNNConfig:
     max_edges_per_relation: int = 0  # >0: deterministic edge sampling cap
     lr_schedule: str = "cosine"    # cosine decay to min_lr_ratio * lr
     min_lr_ratio: float = 0.1
-    focal_gamma: float = 1.0  # AML-style hard-example focus (link loss)
+    focal_gamma: float = 1.0  # hard-example focus (link loss)
+    # Query-anchor objective: "infonce" contrasts each query against all
+    # anchor documents in batch (temperature below); "bce" is the older
+    # one-positive/one-negative form kept for ablation.
+    anchor_mode: str = "infonce"
+    # 0.2: softer contrast than 0.1 generalised better in the same
+    # 5-seed ablation (val MRR 0.244 -> 0.282 in the final combo).
+    anchor_temperature: float = 0.2
+    # Query-side adapter W_q (identity init) applied after W_in on the
+    # query path only.  Off by default: 5-seed ablation (synthetic
+    # corpus, held-out protocol) showed the free adapter drifts the
+    # query projection away from the doc manifold (pure-GNN val
+    # Hit@5 0.411 -> 0.453, test 0.358 -> 0.420 with it off); the
+    # shared W_in anchor alignment generalises better.  Opt in only
+    # with evidence on the target corpus.
+    query_adapter: bool = False
+    # Scale on the trainable doc embedding inside H0 (<1 limits how far
+    # documents can drift from the query-reachable projection space).
+    doc_emb_scale: float = 1.0
+    # Mask training fact-pair partners out of the InfoNCE denominator:
+    # the query of doc A must rank its fact partner B high, so B is a
+    # false negative in the anchor contrast, not a negative.
+    anchor_mask_positives: bool = False
+    # Stop-gradient on the document side of the anchor loss: only the
+    # query projection (W_in/W_q) moves toward the doc manifold, the
+    # link-trained doc embeddings are not pulled toward raw text.
+    anchor_stopgrad_doc: bool = False
+    # Symmetric InfoNCE: also contrast each document against all
+    # anchor queries (mean of the two directions).
+    anchor_symmetric: bool = False
 
+    def __post_init__(self) -> None:
+        def _bad(name: str, value, rule: str) -> None:
+            raise ValueError(f"GNNConfig.{name}={value!r} violates {rule}")
 
-def _softplus(x: np.ndarray) -> np.ndarray:
-    return np.logaddexp(0.0, x)
+        if not isinstance(self.hidden_dim, (int, np.integer)) or self.hidden_dim < 1:
+            _bad("hidden_dim", self.hidden_dim, ">= 1")
+        # layers=0 is the MLP ablation (projection only, no message passing).
+        if not isinstance(self.layers, (int, np.integer)) or self.layers < 0:
+            _bad("layers", self.layers, ">= 0")
+        if not isinstance(self.epochs, (int, np.integer)) or self.epochs < 1:
+            _bad("epochs", self.epochs, ">= 1")
+        if not np.isfinite(self.lr) or self.lr <= 0:
+            _bad("lr", self.lr, "> 0")
+        if not np.isfinite(self.weight_decay) or self.weight_decay < 0:
+            _bad("weight_decay", self.weight_decay, ">= 0")
+        if not isinstance(self.neg_per_pos, (int, np.integer)) or self.neg_per_pos < 1:
+            _bad("neg_per_pos", self.neg_per_pos, ">= 1")
+        if not (0.0 <= self.teleport <= 1.0):
+            _bad("teleport", self.teleport, "in [0, 1]")
+        if not isinstance(self.seed, (int, np.integer)):
+            _bad("seed", self.seed, "int")
+        if not np.isfinite(self.anchor_weight) or self.anchor_weight < 0:
+            _bad("anchor_weight", self.anchor_weight, ">= 0")
+        if isinstance(self.exclude_relations, str) or not isinstance(
+                self.exclude_relations, tuple):
+            raise TypeError(
+                "GNNConfig.exclude_relations must be a tuple of relation "
+                f"names, got {type(self.exclude_relations).__name__}; a bare "
+                "string would be split into characters and leak fact edges")
+        if not all(isinstance(r, str) and r for r in self.exclude_relations):
+            _bad("exclude_relations", self.exclude_relations,
+                 "tuple of non-empty strings")
+        if not (0.0 <= self.val_fraction < 1.0):
+            _bad("val_fraction", self.val_fraction, "in [0, 1)")
+        if not isinstance(self.patience, (int, np.integer)) or self.patience < 1:
+            _bad("patience", self.patience, ">= 1")
+        if not isinstance(self.use_doc_emb, bool):
+            _bad("use_doc_emb", self.use_doc_emb, "bool")
+        for name in ("category_weight", "feedback_weight"):
+            value = getattr(self, name)
+            if not np.isfinite(value) or value < 0:
+                _bad(name, value, ">= 0")
+        if (not isinstance(self.max_edges_per_relation, (int, np.integer))
+                or self.max_edges_per_relation < 0):
+            _bad("max_edges_per_relation", self.max_edges_per_relation, ">= 0")
+        if self.lr_schedule not in ("cosine", "none"):
+            _bad("lr_schedule", self.lr_schedule, "'cosine' or 'none'")
+        if not (0.0 <= self.min_lr_ratio <= 1.0):
+            _bad("min_lr_ratio", self.min_lr_ratio, "in [0, 1]")
+        if not np.isfinite(self.focal_gamma) or self.focal_gamma < 0:
+            _bad("focal_gamma", self.focal_gamma, ">= 0")
+        if self.anchor_mode not in ("infonce", "bce"):
+            _bad("anchor_mode", self.anchor_mode, "'infonce' or 'bce'")
+        if not np.isfinite(self.anchor_temperature) or self.anchor_temperature <= 0:
+            _bad("anchor_temperature", self.anchor_temperature, "> 0")
+        if not isinstance(self.query_adapter, bool):
+            _bad("query_adapter", self.query_adapter, "bool")
+        if not np.isfinite(self.doc_emb_scale) or self.doc_emb_scale < 0:
+            _bad("doc_emb_scale", self.doc_emb_scale, ">= 0")
+        if not isinstance(self.anchor_mask_positives, bool):
+            _bad("anchor_mask_positives", self.anchor_mask_positives, "bool")
+        for name in ("anchor_stopgrad_doc", "anchor_symmetric"):
+            if not isinstance(getattr(self, name), bool):
+                _bad(name, getattr(self, name), "bool")
 
 
 def _sigmoid(x: np.ndarray) -> np.ndarray:
     return 0.5 * (1.0 + np.tanh(0.5 * x))
+
+
+def _safe_normalise_rows(x: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Row L2-normalise; near-zero rows map to zero (never amplified).
+
+    Returns (normalised, norms, safe_mask).  The backward pass must use
+    the same mask so a zero row produces zero gradient, not dz/1e-12.
+    """
+    norms = np.linalg.norm(x, axis=1, keepdims=True)
+    safe = (norms[:, 0] > _NORM_EPS)
+    out = np.zeros_like(x)
+    if safe.any():
+        out[safe] = x[safe] / norms[safe]
+    return out, norms, safe
+
+
+def _clip_grads(grads: dict[str, np.ndarray],
+                names, max_norm: float = _GRAD_CLIP) -> float:
+    """Global-norm gradient clipping in place over ``names``."""
+    total = math.sqrt(sum(float(np.sum(grads[n] ** 2))
+                          for n in names if n in grads))
+    if total > max_norm:
+        factor = max_norm / total
+        for n in names:
+            if n in grads:
+                grads[n] = grads[n] * factor
+    return total
 
 
 class RelationGNN:
@@ -97,47 +261,124 @@ class RelationGNN:
     edge_src/edge_dst/edge_type: parallel edge arrays; both directions of
         an undirected edge should be present (the pipeline emits both).
         Aggregation for node ``i`` averages neighbours ``j`` over edges
-        ``(i, j)`` per relation.
+        ``(i, j)`` per relation.  Self-loops are dropped.
     relation_names: name per edge-type id.
+    doc_labels: optional ``(n_docs,)`` category labels; ``-1`` = unlabelled.
+    frozen_doc_ids: judged/held-out documents whose ``doc_emb`` rows and
+        incoming node-row gradients are frozen (stop-grad) so evaluation
+        cannot leak through trainable embeddings.
     """
 
     def __init__(self, node_features: np.ndarray, edge_src: np.ndarray,
                  edge_dst: np.ndarray, edge_type: np.ndarray,
                  relation_names: list[str], n_docs: int,
                  config: GNNConfig | None = None,
-                 doc_labels: np.ndarray | None = None):
+                 doc_labels: np.ndarray | None = None,
+                 frozen_doc_ids=None):
         self.config = config or GNNConfig()
         cfg = self.config
         self.X = np.asarray(node_features, dtype=np.float64)
+        if self.X.ndim != 2:
+            raise ValueError(f"node_features must be 2-D, got {self.X.shape}")
+        if not np.all(np.isfinite(self.X)):
+            raise ValueError("node_features contains non-finite values")
         self.n_nodes, self.d_in = self.X.shape
+        if not (0 <= int(n_docs) <= self.n_nodes):
+            raise ValueError(
+                f"n_docs={n_docs} out of range for {self.n_nodes} nodes")
         self.n_docs = int(n_docs)
         self.relation_names = list(relation_names)
-        self.doc_labels = (None if doc_labels is None
-                           else np.asarray(doc_labels, dtype=int))
-        self.n_categories = (int(self.doc_labels.max()) + 1
-                             if self.doc_labels is not None
-                             and len(self.doc_labels) else 0)
+        if (not self.relation_names
+                or len(set(self.relation_names)) != len(self.relation_names)
+                or not all(isinstance(r, str) and r
+                           for r in self.relation_names)):
+            raise ValueError("relation_names must be unique non-empty strings")
+        unknown = set(cfg.exclude_relations) - set(self.relation_names)
+        if unknown:
+            raise ValueError(
+                f"unknown exclude_relations {sorted(unknown)}; known: "
+                f"{self.relation_names} (a typo would silently feed the "
+                "excluded relation into message passing)")
+        src_all = np.asarray(edge_src)
+        dst_all = np.asarray(edge_dst)
+        type_all = np.asarray(edge_type)
+        if not (len(src_all) == len(dst_all) == len(type_all)):
+            raise ValueError("edge_src/edge_dst/edge_type length mismatch")
+        if len(src_all):
+            for name, arr in (("edge_src", src_all), ("edge_dst", dst_all)):
+                if arr.min() < 0 or arr.max() >= self.n_nodes:
+                    raise ValueError(f"{name} endpoint out of range "
+                                     f"[0, {self.n_nodes})")
+            if type_all.min() < 0 or type_all.max() >= len(self.relation_names):
+                raise ValueError("edge_type id out of range for relation_names")
+        if doc_labels is None:
+            self.doc_labels = None
+            self.n_categories = 0
+        else:
+            labels = np.asarray(doc_labels)
+            if labels.shape != (self.n_docs,):
+                raise ValueError(
+                    f"doc_labels shape {labels.shape} != ({self.n_docs},)")
+            if not np.all(np.equal(labels, np.floor(labels))):
+                raise ValueError("doc_labels must be integers (-1 = unlabelled)")
+            self.doc_labels = labels.astype(int)
+            if len(self.doc_labels) and self.doc_labels.min() < -1:
+                raise ValueError("doc_labels below -1 are invalid")
+            self.n_categories = (int(self.doc_labels.max()) + 1
+                                 if len(self.doc_labels)
+                                 and self.doc_labels.max() >= 0 else 0)
+        self._frozen_docs = np.zeros(self.n_docs, dtype=bool)
+        if frozen_doc_ids is not None:
+            self.freeze_docs(frozen_doc_ids)
+        # Validation slice frozen by fit() for the finetune rollback gate.
+        self._val_pairs_fixed: np.ndarray | None = None
+        self._val_negatives_fixed: np.ndarray | None = None
+        self._forbidden_pairs: set[tuple[int, int]] = set()
+
         rng = np.random.RandomState(cfg.seed)
+        # Edge sampling gets its own stream so toggling the cap never
+        # changes parameter initialisation.
+        edge_rng = np.random.RandomState(cfg.seed + 7919)
+
+        # While the category head is on, doc-category edges are excluded
+        # from message passing: otherwise the head reads its label off
+        # the category node instead of learning a representation.
+        excluded = set(cfg.exclude_relations)
+        if (cfg.category_weight > 0 and self.doc_labels is not None
+                and "doc-category" in self.relation_names):
+            excluded.add("doc-category")
+        self._excluded_relations = frozenset(excluded)
 
         # Per-relation row-normalised adjacency as edge lists, pre-sorted
         # for segment-sum aggregation (np.add.reduceat) in both directions;
         # np.add.at over every edge each epoch is the slow path.
         self._rel_edges: list[dict | None] = []
-        excluded = set(cfg.exclude_relations)
         for r, name in enumerate(self.relation_names):
             if name in excluded:
                 self._rel_edges.append(None)
                 continue
-            mask = np.asarray(edge_type) == r
-            src = np.asarray(edge_src)[mask].astype(int)
-            dst = np.asarray(edge_dst)[mask].astype(int)
+            mask = type_all == r
+            src = src_all[mask].astype(int)
+            dst = dst_all[mask].astype(int)
+            keep = src != dst  # no self-loops: neighbours only
+            src, dst = src[keep], dst[keep]
             if len(src) == 0:
                 self._rel_edges.append(None)
                 continue
             cap = cfg.max_edges_per_relation
             if cap and len(src) > cap:  # large-corpus edge sampling
-                keep = np.sort(rng.choice(len(src), cap, replace=False))
-                src, dst = src[keep], dst[keep]
+                # Sample undirected pairs as atoms so (i, j) and (j, i)
+                # are kept or dropped together (symmetry preserved).
+                lo = np.minimum(src, dst)
+                hi = np.maximum(src, dst)
+                pair_key = lo.astype(np.int64) * max(self.n_nodes, 1) + hi
+                uniq_keys, inverse = np.unique(pair_key, return_inverse=True)
+                n_pairs = max(cap // 2, 1)
+                if len(uniq_keys) > n_pairs:
+                    chosen = edge_rng.choice(len(uniq_keys), n_pairs,
+                                             replace=False)
+                    keep_mask = np.isin(inverse, chosen)
+                    src, dst = src[keep_mask], dst[keep_mask]
             degree = np.bincount(src, minlength=self.n_nodes).astype(np.float64)
             degree[degree == 0] = 1.0
             w = 1.0 / degree[src]
@@ -146,12 +387,14 @@ class RelationGNN:
                 "fwd": self._segment_index(src),
                 "bwd": self._segment_index(dst),
             })
+        self._active = np.array([e is not None for e in self._rel_edges])
 
         h = cfg.hidden_dim
         self.params: dict[str, np.ndarray] = {
             "W_in": rng.randn(self.d_in, h) * math.sqrt(2.0 / (self.d_in + h)),
             "doc_emb": np.zeros((self.n_docs, h)),
-            "gates": np.full(len(self.relation_names), -0.5),
+            # Softmax gates: 0 = uniform over active relations.
+            "gates": np.zeros(len(self.relation_names)),
             "log_scale": np.array([math.log(5.0)]),
             "bias": np.array([-1.0]),
         }
@@ -161,11 +404,57 @@ class RelationGNN:
         # Multi-task heads: category prediction + feedback prediction,
         # plus query-conditioned relation attention.
         self.params["W_cat"] = rng.randn(h, max(self.n_categories, 1)) * 0.01
+        self.params["W_q"] = np.eye(h)
         self.params["W_fb"] = np.zeros(h)
         self.params["b_fb"] = np.zeros(1)
         self.params["W_att"] = np.zeros((h, len(self.relation_names)))
         self.params["b_att"] = np.zeros(len(self.relation_names))
         self.history: list[dict] = []
+
+    # ------------------------------------------------------------ freezing
+    def freeze_docs(self, doc_ids) -> None:
+        """Freeze judged documents: no ``doc_emb`` update, no gradient
+        into their node rows (stop-grad) during any training.  Call
+        before ``fit`` for an honest held-out evaluation."""
+        ids = self._validate_indices(doc_ids, "frozen_doc_ids")
+        self._frozen_docs[ids] = True
+
+    @property
+    def frozen_doc_ids(self) -> np.ndarray:
+        return np.flatnonzero(self._frozen_docs)
+
+    # ---------------------------------------------------------- validation
+    def _validate_indices(self, ids, name: str) -> np.ndarray:
+        arr = np.asarray(list(ids) if not isinstance(ids, np.ndarray)
+                         else ids, dtype=np.int64).reshape(-1)
+        if len(arr) and (arr.min() < 0 or arr.max() >= self.n_docs):
+            raise ValueError(
+                f"{name} contains doc id outside [0, {self.n_docs}); "
+                "negative ids would silently wrap")
+        return arr.astype(int)
+
+    def _validate_pairs(self, pairs, name: str) -> np.ndarray:
+        arr = np.asarray(pairs, dtype=np.int64)
+        if arr.size == 0:
+            return np.empty((0, 2), dtype=int)
+        if arr.ndim != 2 or arr.shape[1] != 2:
+            raise ValueError(f"{name} must have shape (n, 2), got {arr.shape}")
+        if arr.min() < 0 or arr.max() >= self.n_docs:
+            raise ValueError(
+                f"{name} contains doc id outside [0, {self.n_docs}); "
+                "negative ids would silently wrap")
+        return arr.astype(int)
+
+    def _validate_query_features(self, query_features, name="query_features"):
+        qf = np.asarray(query_features, dtype=np.float64)
+        if qf.shape != (self.n_docs, self.d_in):
+            raise ValueError(
+                f"{name} must have shape (n_docs={self.n_docs}, "
+                f"d_in={self.d_in}) with rows indexed by doc id, "
+                f"got {qf.shape}")
+        if not np.all(np.isfinite(qf)):
+            raise ValueError(f"{name} contains non-finite values")
+        return qf
 
     def _segment_index(self, keys: np.ndarray):
         """Sort order + reduceat starts for summing rows grouped by node."""
@@ -184,11 +473,17 @@ class RelationGNN:
 
     # ------------------------------------------------------------- forward
     def _forward(self, gate_scale: np.ndarray | None = None) -> tuple[np.ndarray, dict]:
-        """Return (normalised doc embeddings, cache for backprop)."""
+        """Return (normalised doc embeddings, cache for backprop).
+
+        Zero/near-zero document rows stay zero; consumers must use
+        cosine-style scoring, never raw dot products on unnormalised
+        rows (isolated docs shrink by ``teleport ** layers`` before
+        normalisation).
+        """
         cfg, p = self.config, self.params
         h0 = self.X @ p["W_in"]
         if cfg.use_doc_emb:
-            h0[:self.n_docs] += p["doc_emb"]
+            h0[:self.n_docs] += cfg.doc_emb_scale * p["doc_emb"]
         gates = self._normalised_gates()
         if gate_scale is not None:
             gates = gates * np.asarray(gate_scale, dtype=np.float64)
@@ -212,44 +507,38 @@ class RelationGNN:
                 {"per_relation": per_relation, "messages": messages,
                  "act": act})
         raw = hidden[:self.n_docs]
-        norms = np.linalg.norm(raw, axis=1, keepdims=True)
-        norms = np.maximum(norms, 1e-12)
-        z = raw / norms
-        cache = {"h0": h0, "gates": gates, "hidden": hidden, "layers": layer_caches,
-                 "raw": raw, "norms": norms, "z": z}
+        z, norms, safe = _safe_normalise_rows(raw)
+        cache = {"h0": h0, "gates": gates, "hidden": hidden,
+                 "layers": layer_caches, "raw": raw, "norms": norms,
+                 "safe": safe, "z": z}
         return z, cache
 
     def encode_docs(self) -> np.ndarray:
-        """L2-normalised document embeddings from the trained encoder."""
+        """L2-normalised document embeddings (zero rows stay zero)."""
         z, _ = self._forward()
         return z.astype(np.float32)
 
     def _normalised_gates(self) -> np.ndarray:
-        """Relation gates normalised: active gates sum to n_active.
+        """Relation gates: ``n_active * softmax(gates[active])``.
 
-        Softmax over active relations (scaled by count so the message
-        magnitude is unchanged) prevents one relation's gate from
-        exploding and drowning the rest — gates compete for a fixed
-        budget, which is what makes them interpretable.
+        Active gates sum to the number of active relations, so message
+        magnitude is unchanged and gates compete for a fixed budget —
+        interpretable, but a single active relation's gate is pinned
+        at 1 (zero gradient) by construction.
         """
         raw = self.params["gates"]
-        active = np.array([e is not None for e in self._rel_edges])
         gates = np.zeros(len(raw))
-        if active.any():
-            shifted = raw[active] - raw[active].max()
+        if self._active.any():
+            shifted = raw[self._active] - raw[self._active].max()
             exp = np.exp(shifted)
-            gates[active] = active.sum() * exp / exp.sum()
+            gates[self._active] = self._active.sum() * exp / exp.sum()
         return gates
 
     def encode_nodes(self) -> np.ndarray:
         """L2-normalised embeddings for *all* nodes (docs/entities/persons)."""
         _, cache = self._forward()
-        hidden = cache["h0"] if False else None
-        # Recompute final hidden via doc path cache: raw is doc slice of
-        # final hidden; store full hidden in cache instead.
-        full = cache["hidden"]
-        norms = np.maximum(np.linalg.norm(full, axis=1, keepdims=True), 1e-12)
-        return (full / norms).astype(np.float32)
+        full, _, _ = _safe_normalise_rows(cache["hidden"])
+        return full.astype(np.float32)
 
     def relation_doc_embeddings(self) -> dict[str, np.ndarray]:
         """Doc embeddings with only one relation active (attention basis)."""
@@ -264,21 +553,70 @@ class RelationGNN:
             out[name] = z.astype(np.float32)
         return out
 
-    def attention_weights(self, query_emb: np.ndarray) -> np.ndarray:
-        """Query-conditioned relation attention: (n_queries, n_relations)."""
+    def _project_query(self, query_emb: np.ndarray) -> np.ndarray:
+        """Unnormalised query projection: W_in then optional W_q adapter."""
         q = np.asarray(query_emb, dtype=np.float64) @ self.params["W_in"]
+        if self.config.query_adapter:
+            q = q @ self.params["W_q"]
+        return q
+
+    def attention_weights(self, query_emb: np.ndarray) -> np.ndarray:
+        """Query-conditioned relation attention: (n_queries, n_relations).
+
+        The query projection is L2-normalised exactly as in
+        ``encode_query``/``fit_attention``, so training and inference
+        see the same logits.
+        """
+        qe = np.asarray(query_emb, dtype=np.float64)
+        if qe.ndim != 2 or qe.shape[1] != self.d_in:
+            raise ValueError(
+                f"query_emb must have shape (n, {self.d_in}), got {qe.shape}")
+        q, _, _ = _safe_normalise_rows(self._project_query(qe))
         logits = q @ self.params["W_att"] + self.params["b_att"]
-        active = np.array([e is not None for e in self._rel_edges])
-        logits[:, ~active] = -1e9
+        if not self._active.any():
+            return np.zeros_like(logits)
+        logits[:, ~self._active] = -1e9
         logits -= logits.max(axis=1, keepdims=True)
         exp = np.exp(logits)
         return exp / exp.sum(axis=1, keepdims=True)
 
     def encode_query(self, query_emb: np.ndarray) -> np.ndarray:
-        """Project text-query embeddings into the document space."""
-        q = np.asarray(query_emb, dtype=np.float64) @ self.params["W_in"]
-        norms = np.maximum(np.linalg.norm(q, axis=1, keepdims=True), 1e-12)
-        return (q / norms).astype(np.float32)
+        """Project text-query embeddings into the document space.
+
+        This is a projection, not message passing: the query does not
+        enter the graph.  It is trained into doc space by the anchor
+        loss (on by default) during ``fit``.
+        """
+        qe = np.asarray(query_emb, dtype=np.float64)
+        if qe.ndim != 2 or qe.shape[1] != self.d_in:
+            raise ValueError(
+                f"query_emb must have shape (n, {self.d_in}), got {qe.shape}")
+        q, _, _ = _safe_normalise_rows(self._project_query(qe))
+        return q.astype(np.float32)
+
+    def score_query_docs(self, query_emb: np.ndarray,
+                         doc_indices=None) -> np.ndarray:
+        """Canonical query-document score, identical to the feedback
+        training objective: ``scale*cos + (q*z).W_fb + b_fb + bias``.
+
+        ``query_emb`` is a single ``(d_in,)`` text embedding (or
+        ``(1, d_in)``).  Returns one score per selected document.
+        """
+        qe = np.asarray(query_emb, dtype=np.float64).reshape(-1)
+        if qe.shape != (self.d_in,):
+            raise ValueError(
+                f"query_emb must have shape ({self.d_in},), got {qe.shape}")
+        q_raw = self._project_query(qe[None, :])[0]
+        norm = np.linalg.norm(q_raw)
+        q = q_raw / norm if norm > _NORM_EPS else np.zeros_like(q_raw)
+        z, _ = self._forward()
+        if doc_indices is not None:
+            z = z[self._validate_indices(doc_indices, "doc_indices")]
+        p = self.params
+        scale = float(np.exp(np.clip(p["log_scale"][0],
+                                     _LOG_SCALE_MIN, _LOG_SCALE_MAX)))
+        return (scale * (z @ q) + (z * q[None, :]) @ p["W_fb"]
+                + float(p["b_fb"][0]) + float(p["bias"][0]))
 
     def relation_gates(self) -> dict[str, float]:
         """Learned per-relation gate values (excluded relations omitted)."""
@@ -288,24 +626,84 @@ class RelationGNN:
                 if self._rel_edges[r] is not None}
 
     # -------------------------------------------------------- loss + grads
+    def _forbidden_keys(self, forbidden: set[tuple[int, int]]) -> np.ndarray:
+        if not forbidden:
+            return np.empty(0, dtype=np.int64)
+        pairs = np.array(sorted(forbidden), dtype=np.int64)
+        lo = np.minimum(pairs[:, 0], pairs[:, 1])
+        hi = np.maximum(pairs[:, 0], pairs[:, 1])
+        return np.unique(lo * max(self.n_docs, 1) + hi)
+
     def _sample_negatives(self, positives: np.ndarray,
                           forbidden: set[tuple[int, int]],
                           rng: np.random.RandomState) -> np.ndarray:
+        """Vectorised uniform negative pairs: no self-pairs, no forbidden
+        pairs, exactly ``neg_per_pos * len(positives)`` of them or raise
+        (silently returning fewer would skew the class balance)."""
         n_neg = len(positives) * self.config.neg_per_pos
-        negs = np.empty((n_neg, 2), dtype=int)
+        if n_neg == 0:
+            return np.empty((0, 2), dtype=int)
+        if self.n_docs < 2:
+            raise ValueError("negative sampling needs at least 2 documents")
+        forb_keys = self._forbidden_keys(forbidden)
+        total_pairs = self.n_docs * (self.n_docs - 1) // 2
+        if total_pairs - len(forb_keys) <= 0:
+            raise RuntimeError(
+                "no allowable negative pairs: forbidden set covers every "
+                "document pair")
+        chunks: list[np.ndarray] = []
         filled = 0
-        attempts = 0
-        while filled < n_neg and attempts < n_neg * 50 + 100:
-            batch = rng.randint(0, self.n_docs, size=(n_neg - filled, 2))
-            attempts += len(batch)
-            for a, b in batch:
-                if a == b or (min(a, b), max(a, b)) in forbidden:
-                    continue
-                negs[filled] = (a, b)
-                filled += 1
-                if filled >= n_neg:
+        for _ in range(200):
+            if filled >= n_neg:
+                break
+            need = n_neg - filled
+            batch = min(max(2 * need, 256), 2_000_000)
+            ab = rng.randint(0, self.n_docs, size=(batch, 2))
+            lo = np.minimum(ab[:, 0], ab[:, 1])
+            hi = np.maximum(ab[:, 0], ab[:, 1])
+            key = lo.astype(np.int64) * self.n_docs + hi
+            ok = (lo != hi) & ~np.isin(key, forb_keys)
+            kept = np.stack([lo[ok], hi[ok]], axis=1)
+            chunks.append(kept)
+            filled += len(kept)
+        if filled < n_neg:
+            raise RuntimeError(
+                f"could only sample {filled}/{n_neg} negatives; forbidden "
+                "set too dense for rejection sampling")
+        return np.concatenate(chunks)[:n_neg].astype(int)
+
+    def _sample_anchor_negatives(self, owners: np.ndarray,
+                                 forbidden: set[tuple[int, int]],
+                                 rng: np.random.RandomState):
+        """One negative doc per owner: never the owner, never forbidden.
+
+        Owners for whom every other document is forbidden are dropped
+        (returned owners are the kept subset)."""
+        if len(owners) == 0 or self.n_docs < 2:
+            return owners[:0], np.empty(0, dtype=int)
+        forb_keys = self._forbidden_keys(forbidden)
+        negs = rng.randint(0, self.n_docs, size=len(owners))
+        for _ in range(100):
+            lo = np.minimum(owners, negs)
+            hi = np.maximum(owners, negs)
+            key = lo.astype(np.int64) * self.n_docs + hi
+            bad = (negs == owners) | np.isin(key, forb_keys)
+            if not bad.any():
+                return owners, negs.astype(int)
+            negs[bad] = rng.randint(0, self.n_docs, size=int(bad.sum()))
+        # Deterministic fallback for the stubborn remainder.
+        keep_owners, keep_negs = [], []
+        forb_set = {(min(a, b), max(a, b)) for a, b in forbidden}
+        for i, j in zip(owners, negs):
+            if j != i and (min(i, j), max(i, j)) not in forb_set:
+                keep_owners.append(i); keep_negs.append(j)
+                continue
+            for cand in range(self.n_docs):
+                if cand != i and (min(i, cand), max(i, cand)) not in forb_set:
+                    keep_owners.append(i); keep_negs.append(cand)
                     break
-        return negs[:filled]
+        return (np.array(keep_owners, dtype=int),
+                np.array(keep_negs, dtype=int))
 
     def loss_and_grads(self, positives: np.ndarray,
                        forbidden: set[tuple[int, int]],
@@ -317,38 +715,61 @@ class RelationGNN:
                        feedback_query: np.ndarray | None = None,
                        feedback_pos: list[int] | None = None,
                        feedback_neg: list[int] | None = None,
+                       apply_cat: bool = True,
                        ) -> tuple[float, dict[str, np.ndarray]]:
-        """Full-batch BCE link-prediction loss and analytic gradients.
+        """Full-batch link-prediction loss and analytic gradients.
 
         ``negatives``/``anchor_negatives`` may be supplied to make the
         loss a deterministic function of the parameters (gradient checks).
+        ``query_features`` rows are indexed by doc id: shape
+        ``(n_docs, d_in)``.  The category head runs only when
+        ``apply_cat`` and ``anchor_indices`` are both given — it never
+        trains on all documents by default, so held-out labels cannot
+        leak through a forgotten argument.  Weight decay is *not* part
+        of this loss; ``fit`` applies it decoupled (AdamW).
         """
         cfg, p = self.config, self.params
-        z, cache = self._forward()
-        scale = float(np.exp(p["log_scale"][0]))
-        bias = float(p["bias"][0])
-
+        positives = self._validate_pairs(positives, "positives")
         if negatives is None:
             negatives = self._sample_negatives(positives, forbidden, rng)
-        positives = np.asarray(positives, dtype=int).reshape(-1, 2)
-        if len(positives) == 0 and negatives is None:
-            negatives = np.empty((0, 2), dtype=int)
-        pairs = (np.vstack([positives, negatives]) if len(positives) or len(negatives)
+        else:
+            negatives = self._validate_pairs(negatives, "negatives")
+        anchor_idx = (None if anchor_indices is None else
+                      self._validate_indices(anchor_indices, "anchor_indices"))
+
+        z, cache = self._forward()
+        scale = float(np.exp(np.clip(p["log_scale"][0],
+                                     _LOG_SCALE_MIN, _LOG_SCALE_MAX)))
+        bias = float(p["bias"][0])
+
+        pairs = (np.vstack([positives, negatives])
+                 if len(positives) or len(negatives)
                  else np.empty((0, 2), dtype=int))
         labels = np.concatenate([np.ones(len(positives)),
                                  -np.ones(len(negatives))])
         cos = np.sum(z[pairs[:, 0]] * z[pairs[:, 1]], axis=1)
         scores = scale * cos + bias
         if len(pairs):
-            # Focal loss (AML hard-example mining): easy links down-weighted.
+            # Class-balanced weights: positives are 1/(1+neg_per_pos) of
+            # the batch but carry half the loss.
+            weights = np.empty(len(pairs))
+            if len(positives) and len(negatives):
+                weights[:len(positives)] = 0.5 / len(positives)
+                weights[len(positives):] = 0.5 / len(negatives)
+            else:
+                weights[:] = 1.0 / len(pairs)
             gamma = cfg.focal_gamma
             bce = np.logaddexp(0.0, -labels * scores)
             p_err = _sigmoid(-labels * scores)
-            focal_w = p_err ** gamma
-            loss = float(np.mean(focal_w * bce))
-            # Exact derivative incl. focal weight's own derivative.
-            dw = gamma * focal_w * (1.0 - p_err) * (-labels) if gamma else 0.0
-            dscores = (dw * bce + focal_w * p_err * (-labels)) / len(pairs)
+            if gamma == 0.0:
+                loss = float(np.sum(weights * bce))
+                dscores = weights * p_err * (-labels)
+            else:
+                focal_w = p_err ** gamma
+                loss = float(np.sum(weights * focal_w * bce))
+                # Exact derivative incl. focal weight's own derivative.
+                dw = gamma * focal_w * (1.0 - p_err) * (-labels)
+                dscores = weights * (dw * bce + focal_w * p_err * (-labels))
         else:
             loss, dscores = 0.0, np.empty(0)
 
@@ -360,120 +781,214 @@ class RelationGNN:
             "bias": np.array([np.sum(dscores)]),
         }
 
-        # Optional query-anchor loss: query projection should land on its
-        # own document, not on a random unrelated one.
+        # Query-anchor loss: align the query projection with its own
+        # document in the cosine geometry ranking uses (no W_fb term).
+        # Default InfoNCE contrasts each anchor query against every
+        # anchor document in batch; "bce" keeps one sampled negative.
         dq_raw = None
+        qf = None
+        q_pre = None
         if cfg.anchor_weight > 0 and query_features is not None:
-            qf = np.asarray(query_features, dtype=np.float64)
-            q_raw = qf @ p["W_in"]
-            q_norms = np.maximum(
-                np.linalg.norm(q_raw, axis=1, keepdims=True), 1e-12)
-            q = q_raw / q_norms
-            # Anchor loss trains on training-side documents only
-            # (anchor_indices); held-out judged docs never anchor, so
-            # their query text cannot leak into the encoder.  Using all
-            # docs would be a transductive component.
-            owners_all = (np.arange(self.n_docs) if anchor_indices is None
-                          else np.asarray(anchor_indices, dtype=int))
-            if anchor_negatives is None:
-                anchor_negatives = np.empty(len(owners_all), dtype=int)
-                for k, i in enumerate(owners_all):
-                    j = int(i)
-                    for _ in range(100):
-                        j = int(rng.randint(0, self.n_docs))
-                        if j != i and (min(i, j), max(i, j)) not in forbidden:
-                            break
-                    anchor_negatives[k] = j
-            anchor_negatives = np.asarray(anchor_negatives, dtype=int)
-            n_anchor = min(len(anchor_negatives), len(owners_all))
-            anchor_negatives = anchor_negatives[:n_anchor]
-            owners = owners_all[:n_anchor]
-            a_pairs = np.vstack([
-                np.stack([owners, owners], axis=1),
-                np.stack([owners, anchor_negatives], axis=1)])
-            a_labels = np.concatenate([np.ones(n_anchor),
-                                       -np.ones(n_anchor)])
-            a_cos = np.sum(q[a_pairs[:, 0]] * z[a_pairs[:, 1]], axis=1)
-            # Feedback-prediction head: learned interaction term.
-            a_inter = np.sum((q[a_pairs[:, 0]] * z[a_pairs[:, 1]])
-                             * p["W_fb"][None, :], axis=1) + p["b_fb"][0]
-            a_scores = scale * a_cos + a_inter + bias
-            loss += cfg.anchor_weight * float(
-                np.mean(np.logaddexp(0.0, -a_labels * a_scores)))
-            da = (cfg.anchor_weight * _sigmoid(-a_labels * a_scores)
-                  * (-a_labels) / len(a_pairs))
+            qf = self._validate_query_features(query_features)
+            q_pre = qf @ p["W_in"]
+            q_raw_all = q_pre @ p["W_q"] if cfg.query_adapter else q_pre
+            q, q_norms, q_safe = _safe_normalise_rows(q_raw_all)
+            # Anchor trains on training-side documents only
+            # (anchor_indices); held-out judged docs never anchor.
+            # Default (no anchor_indices): every non-frozen document —
+            # frozen/judged docs are excluded even if the caller
+            # forgot to pass anchor_indices.
+            owners_all = (np.flatnonzero(~self._frozen_docs)
+                          if anchor_idx is None else anchor_idx)
+            if anchor_negatives is not None:
+                supplied = self._validate_indices(
+                    anchor_negatives, "anchor_negatives")
+                if len(supplied) != len(owners_all):
+                    raise ValueError(
+                        "anchor_negatives must align with anchor owners "
+                        f"({len(owners_all)}), got {len(supplied)}")
+                if np.any(supplied == owners_all):
+                    raise ValueError(
+                        "anchor negative equals its owner document")
+            else:
+                supplied = None
             dq = np.zeros_like(q)
-            np.add.at(dq, a_pairs[:, 0],
-                      (da * scale)[:, None] * z[a_pairs[:, 1]])
-            np.add.at(dz, a_pairs[:, 1],
-                      (da * scale)[:, None] * q[a_pairs[:, 0]])
-            grads["log_scale"] += np.array(
-                [np.sum(da * (a_scores - bias - a_inter))])
-            grads["bias"] += np.array([np.sum(da)])
-            grads["W_fb"] = np.sum(
-                da[:, None] * q[a_pairs[:, 0]] * z[a_pairs[:, 1]], axis=0)
-            grads["b_fb"] = np.array([np.sum(da)])
-            np.add.at(dq, a_pairs[:, 0],
-                      da[:, None] * p["W_fb"][None, :] * z[a_pairs[:, 1]])
-            np.add.at(dz, a_pairs[:, 1],
-                      da[:, None] * p["W_fb"][None, :] * q[a_pairs[:, 0]])
-            dq_raw = (dq - q * np.sum(dq * q, axis=1, keepdims=True)) / q_norms
+            if cfg.anchor_mode == "infonce" and len(owners_all) >= 2:
+                owners = owners_all
+                tau = cfg.anchor_temperature
+                n_anchor = len(owners)
+                # Row-chunked exact InfoNCE: the full owners x owners
+                # logit matrix is quadratic memory on large corpora.
+                mask_pairs = []
+                if cfg.anchor_mask_positives and len(positives):
+                    pos_of = {int(d): i for i, d in enumerate(owners)}
+                    for a, b in positives:
+                        ia, ib = pos_of.get(int(a)), pos_of.get(int(b))
+                        if ia is not None and ib is not None and ia != ib:
+                            mask_pairs.append((ia, ib))
+                            mask_pairs.append((ib, ia))
+                q_own, z_own = q[owners], z[owners]
+                chunk = max(1, int(4_000_000 // max(n_anchor, 1)))
+                directions = [(q_own, z_own, True)]
+                if cfg.anchor_symmetric:
+                    directions.append((z_own, q_own, False))
+                weight = cfg.anchor_weight / len(directions)
+                anchor_loss = 0.0
+                for rows_emb, cols_emb, rows_are_query in directions:
+                    for start in range(0, n_anchor, chunk):
+                        stop = min(start + chunk, n_anchor)
+                        logits = (rows_emb[start:stop] @ cols_emb.T) / tau
+                        for ia, ib in mask_pairs:
+                            if start <= ia < stop:
+                                logits[ia - start, ib] = -1e9
+                        logits -= logits.max(axis=1, keepdims=True)
+                        exp = np.exp(logits)
+                        probs = exp / exp.sum(axis=1, keepdims=True)
+                        rows = np.arange(stop - start)
+                        anchor_loss += float(-np.sum(np.log(np.maximum(
+                            probs[rows, start + rows], 1e-12))))
+                        dlogits = probs
+                        dlogits[rows, start + rows] -= 1.0
+                        dlogits *= weight / (n_anchor * tau)
+                        d_rows = dlogits @ cols_emb
+                        d_cols = dlogits.T @ rows_emb[start:stop]
+                        if rows_are_query:
+                            np.add.at(dq, owners[start:stop], d_rows)
+                            if not cfg.anchor_stopgrad_doc:
+                                np.add.at(dz, owners, d_cols)
+                        else:
+                            if not cfg.anchor_stopgrad_doc:
+                                np.add.at(dz, owners[start:stop], d_rows)
+                            np.add.at(dq, owners, d_cols)
+                loss += weight * anchor_loss / n_anchor
+            else:
+                if supplied is None:
+                    owners, anchor_negs = self._sample_anchor_negatives(
+                        owners_all, forbidden, rng)
+                else:
+                    owners, anchor_negs = owners_all, supplied
+                n_anchor = len(owners)
+                if n_anchor:
+                    a_pairs = np.vstack([
+                        np.stack([owners, owners], axis=1),
+                        np.stack([owners, anchor_negs], axis=1)])
+                    a_labels = np.concatenate([np.ones(n_anchor),
+                                               -np.ones(n_anchor)])
+                    a_cos = np.sum(q[a_pairs[:, 0]] * z[a_pairs[:, 1]],
+                                   axis=1)
+                    a_scores = scale * a_cos + bias
+                    loss += cfg.anchor_weight * float(
+                        np.mean(np.logaddexp(0.0, -a_labels * a_scores)))
+                    da = (cfg.anchor_weight
+                          * _sigmoid(-a_labels * a_scores)
+                          * (-a_labels) / len(a_pairs))
+                    np.add.at(dq, a_pairs[:, 0],
+                              (da * scale)[:, None] * z[a_pairs[:, 1]])
+                    if not cfg.anchor_stopgrad_doc:
+                        np.add.at(dz, a_pairs[:, 1],
+                                  (da * scale)[:, None] * q[a_pairs[:, 0]])
+                    grads["log_scale"] += np.array(
+                        [np.sum(da * (a_scores - bias))])
+                    grads["bias"] += np.array([np.sum(da)])
+            dq_raw = np.zeros_like(q)
+            if q_safe.any():
+                dq_raw[q_safe] = (
+                    (dq - q * np.sum(dq * q, axis=1, keepdims=True))
+                    / q_norms)[q_safe]
 
         # Explicit feedback loss: query should land on used docs, away
-        # from rejected docs (feedback-prediction head, same scoring).
+        # from rejected docs, under the canonical score_query_docs score.
+        grads.setdefault("W_fb", np.zeros_like(p["W_fb"]))
+        grads.setdefault("b_fb", np.zeros_like(p["b_fb"]))
         if feedback_query is not None and (feedback_pos or feedback_neg):
-            fq_raw = np.asarray(feedback_query, dtype=np.float64) @ p["W_in"]
-            fq_norm = max(np.linalg.norm(fq_raw), 1e-12)
-            fq = fq_raw / fq_norm
-            f_docs = list(feedback_pos or []) + list(feedback_neg or [])
-            f_labels = np.array([1.0] * len(feedback_pos or [])
-                                + [-1.0] * len(feedback_neg or []))
+            fq_vec = np.asarray(feedback_query, dtype=np.float64).reshape(-1)
+            if fq_vec.shape != (self.d_in,):
+                raise ValueError(
+                    f"feedback_query must have shape ({self.d_in},), "
+                    f"got {fq_vec.shape}")
+            pos = self._validate_indices(feedback_pos or [], "feedback_pos")
+            neg = self._validate_indices(feedback_neg or [], "feedback_neg")
+            if set(pos.tolist()) & set(neg.tolist()):
+                raise ValueError("doc in both feedback_pos and feedback_neg")
+            fq_pre = fq_vec @ p["W_in"]
+            fq_raw = fq_pre @ p["W_q"] if cfg.query_adapter else fq_pre
+            fq_norm = np.linalg.norm(fq_raw)
+            fq = (fq_raw / fq_norm if fq_norm > _NORM_EPS
+                  else np.zeros_like(fq_raw))
+            f_docs = np.concatenate([pos, neg])
+            f_labels = np.concatenate([np.ones(len(pos)),
+                                       -np.ones(len(neg))])
+            f_weights = np.empty(len(f_docs))
+            if len(pos) and len(neg):
+                f_weights[:len(pos)] = 0.5 / len(pos)
+                f_weights[len(pos):] = 0.5 / len(neg)
+            else:
+                f_weights[:] = 1.0 / len(f_docs)
             f_cos = z[f_docs] @ fq
             f_inter = np.sum(z[f_docs] * fq[None, :] * p["W_fb"][None, :],
                              axis=1) + p["b_fb"][0]
             f_scores = scale * f_cos + f_inter + bias
             w_fb_loss = cfg.feedback_weight
-            loss += w_fb_loss * float(
-                np.mean(np.logaddexp(0.0, -f_labels * f_scores)))
-            df = w_fb_loss * _sigmoid(-f_labels * f_scores) * (-f_labels) / len(f_docs)
-            grads["log_scale"] = grads.get("log_scale", np.zeros(1)) + np.array(
+            loss += w_fb_loss * float(np.sum(
+                f_weights * np.logaddexp(0.0, -f_labels * f_scores)))
+            df = (w_fb_loss * f_weights
+                  * _sigmoid(-f_labels * f_scores) * (-f_labels))
+            grads["log_scale"] += np.array(
                 [np.sum(df * (f_scores - bias - f_inter))])
-            grads["bias"] = grads.get("bias", np.zeros(1)) + np.array([np.sum(df)])
-            grads["W_fb"] = grads.get("W_fb", np.zeros_like(p["W_fb"])) + np.sum(
+            grads["bias"] += np.array([np.sum(df)])
+            grads["W_fb"] = grads["W_fb"] + np.sum(
                 df[:, None] * fq[None, :] * z[f_docs], axis=0)
-            grads["b_fb"] = grads.get("b_fb", np.zeros(1)) + np.array([np.sum(df)])
+            grads["b_fb"] = grads["b_fb"] + np.array([np.sum(df)])
             np.add.at(dz, f_docs, df[:, None] * (
                 scale * fq[None, :] + p["W_fb"][None, :] * fq[None, :]))
             dfq = np.sum(df[:, None] * (
                 scale * z[f_docs] + p["W_fb"][None, :] * z[f_docs]), axis=0)
-            dfq_raw = (dfq - fq * float(dfq @ fq)) / fq_norm
-            grads["_feedback_W_in"] = np.outer(
-                np.asarray(feedback_query, dtype=np.float64), dfq_raw)
+            if fq_norm > _NORM_EPS:
+                dfq_raw = (dfq - fq * float(dfq @ fq)) / fq_norm
+                if cfg.query_adapter:
+                    grads["W_q"] = grads.get(
+                        "W_q", np.zeros_like(p["W_q"])) + np.outer(
+                            fq_pre, dfq_raw)
+                    dfq_raw = dfq_raw @ p["W_q"].T
+                grads["_feedback_W_in"] = np.outer(fq_vec, dfq_raw)
 
-        # Category-prediction head (multi-task): doc embedding -> label.
+        # Category-prediction head (multi-task) on the *unnormalised*
+        # doc rows, so its gradient is not confined to the cosine
+        # tangent space.  Explicit anchor_indices required (anti-leak);
+        # label -1 is masked.
         grads.setdefault("W_cat", np.zeros_like(p["W_cat"]))
-        if (cfg.category_weight > 0 and self.doc_labels is not None
-                and self.n_categories > 1):
-            cat_docs = (np.arange(self.n_docs) if anchor_indices is None
-                        else np.asarray(anchor_indices, dtype=int))
-            logits = z[cat_docs] @ p["W_cat"]
-            logits -= logits.max(axis=1, keepdims=True)
-            probs = np.exp(logits); probs /= probs.sum(axis=1, keepdims=True)
-            labels_cat = self.doc_labels[cat_docs]
-            loss += cfg.category_weight * float(
-                -np.mean(np.log(np.maximum(
-                    probs[np.arange(len(cat_docs)), labels_cat], 1e-12))))
-            dlogits = probs.copy()
-            dlogits[np.arange(len(cat_docs)), labels_cat] -= 1.0
-            dlogits *= cfg.category_weight / len(cat_docs)
-            grads["W_cat"] = z[cat_docs].T @ dlogits
-            np.add.at(dz, cat_docs, dlogits @ p["W_cat"].T)
+        draw_extra = np.zeros_like(cache["raw"])
+        if (apply_cat and cfg.category_weight > 0
+                and self.doc_labels is not None and self.n_categories > 1
+                and anchor_idx is not None and len(anchor_idx)):
+            cat_docs = anchor_idx[self.doc_labels[anchor_idx] >= 0]
+            if len(cat_docs):
+                raw_docs = cache["raw"][cat_docs]
+                logits = raw_docs @ p["W_cat"]
+                logits -= logits.max(axis=1, keepdims=True)
+                probs = np.exp(logits)
+                probs /= probs.sum(axis=1, keepdims=True)
+                labels_cat = self.doc_labels[cat_docs]
+                loss += cfg.category_weight * float(
+                    -np.mean(np.log(np.maximum(
+                        probs[np.arange(len(cat_docs)), labels_cat], 1e-12))))
+                dlogits = probs.copy()
+                dlogits[np.arange(len(cat_docs)), labels_cat] -= 1.0
+                dlogits *= cfg.category_weight / len(cat_docs)
+                grads["W_cat"] = raw_docs.T @ dlogits
+                np.add.at(draw_extra, cat_docs, dlogits @ p["W_cat"].T)
 
-        # Backprop through document normalisation.
-        raw, norms = cache["raw"], cache["norms"]
-        draw = (dz - z * np.sum(dz * z, axis=1, keepdims=True)) / norms
+        # Backprop through document normalisation (zero rows: no grad).
+        raw, norms, safe = cache["raw"], cache["norms"], cache["safe"]
+        draw = draw_extra
+        if safe.any():
+            draw[safe] += ((dz - z * np.sum(dz * z, axis=1, keepdims=True))
+                           / norms)[safe]
+        frozen_rows = np.flatnonzero(self._frozen_docs)
         dhidden = np.zeros_like(cache["h0"])
         dhidden[:self.n_docs] = draw
+        if len(frozen_rows):
+            dhidden[frozen_rows] = 0.0  # stop-grad into judged docs
         dh0 = np.zeros_like(cache["h0"])
         dgates_raw = np.zeros(len(self.relation_names))
         gates = cache["gates"]
@@ -495,50 +1010,65 @@ class RelationGNN:
                     edges["bwd"],
                     edges["w"][:, None] * dmessages[edges["src"]])
             dhidden = dprev
+            if len(frozen_rows):
+                dhidden[frozen_rows] = 0.0
         dh0 += dhidden  # gradient into H0 as the first layer's input
+        if len(frozen_rows):
+            dh0[frozen_rows] = 0.0
         # Normalised-gate Jacobian: g = A * softmax(raw_active).
-        active = np.array([e is not None for e in self._rel_edges])
         grad_gates = np.zeros(len(p["gates"]))
-        if active.any():
-            g_act = gates[active]
-            d_act = dgates_raw[active]
-            grad_gates[active] = g_act * (
-                d_act - float(d_act @ g_act) / active.sum())
+        if self._active.any():
+            g_act = gates[self._active]
+            d_act = dgates_raw[self._active]
+            grad_gates[self._active] = g_act * (
+                d_act - float(d_act @ g_act) / self._active.sum())
         grads["gates"] = grad_gates
-        grads["doc_emb"] = (dh0[:self.n_docs].copy() if cfg.use_doc_emb
+        grads["doc_emb"] = (cfg.doc_emb_scale * dh0[:self.n_docs]
+                            if cfg.use_doc_emb
                             else np.zeros_like(p["doc_emb"]))
+        if len(frozen_rows):
+            grads["doc_emb"][frozen_rows] = 0.0
         grads["W_in"] = self.X.T @ dh0
         if "_feedback_W_in" in grads:
             grads["W_in"] += grads.pop("_feedback_W_in")
-        grads.setdefault("W_fb", np.zeros_like(p["W_fb"]))
-        grads.setdefault("b_fb", np.zeros_like(p["b_fb"]))
+        grads.setdefault("W_q", np.zeros_like(p["W_q"]))
         grads.setdefault("W_att", np.zeros_like(p["W_att"]))
         grads.setdefault("b_att", np.zeros_like(p["b_att"]))
-        if dq_raw is not None:
-            grads["W_in"] += np.asarray(query_features,
-                                         dtype=np.float64).T @ dq_raw
-
-        # Weight decay on matrices/embeddings only.
-        wd = cfg.weight_decay
-        if wd:
-            for name in ["W_in", "doc_emb"] + [f"W_{i}"
-                                               for i in range(cfg.layers)]:
-                loss += wd * float(np.sum(p[name] ** 2))
-                grads[name] += 2.0 * wd * p[name]
+        if dq_raw is not None and qf is not None:
+            if cfg.query_adapter:
+                grads["W_q"] = grads["W_q"] + q_pre.T @ dq_raw
+                dq_raw = dq_raw @ p["W_q"].T
+            grads["W_in"] += qf.T @ dq_raw
         return loss, grads
+
+    @staticmethod
+    def _auc(pos: np.ndarray, neg: np.ndarray) -> float:
+        """Mann-Whitney AUC via rank sums — O(n log n), no P x N matrix."""
+        if len(pos) == 0 or len(neg) == 0:
+            return 0.5
+        neg_sorted = np.sort(neg)
+        left = np.searchsorted(neg_sorted, pos, side="left")
+        right = np.searchsorted(neg_sorted, pos, side="right")
+        wins = left + 0.5 * (right - left)
+        return float(wins.sum() / (len(pos) * len(neg)))
 
     def _link_auc(self, positives: np.ndarray,
                   forbidden: set[tuple[int, int]],
-                  rng: np.random.RandomState) -> float:
-        z, _ = self._forward()
-        negatives = self._sample_negatives(positives, forbidden, rng)
+                  rng: np.random.RandomState,
+                  negatives: np.ndarray | None = None,
+                  z: np.ndarray | None = None) -> float:
+        positives = self._validate_pairs(positives, "positives")
+        if negatives is None:
+            negatives = self._sample_negatives(positives, forbidden, rng)
+        else:
+            negatives = self._validate_pairs(negatives, "negatives")
         if len(positives) == 0 or len(negatives) == 0:
             return 0.5
+        if z is None:
+            z, _ = self._forward()
         pos = np.sum(z[positives[:, 0]] * z[positives[:, 1]], axis=1)
         neg = np.sum(z[negatives[:, 0]] * z[negatives[:, 1]], axis=1)
-        wins = float(np.sum(pos[:, None] > neg[None, :])
-                     + 0.5 * np.sum(pos[:, None] == neg[None, :]))
-        return wins / (len(pos) * len(neg))
+        return self._auc(pos, neg)
 
     # ----------------------------------------------------------------- fit
     def fit(self, train_pairs: list[tuple[int, int]],
@@ -550,35 +1080,73 @@ class RelationGNN:
 
         ``forbidden_pairs`` (held-out judged links) are excluded from
         negative sampling so the model is never taught they are non-links.
-        Early stopping watches link AUC on a validation slice of the
-        *training* pairs and restores the best parameters seen.
+        ``query_features`` rows are indexed by doc id (``(n_docs, d_in)``);
+        without it the anchor loss is skipped for this run.  Early
+        stopping watches link AUC on a validation slice of the *training*
+        pairs against negatives sampled once from an independent RNG
+        stream, and restores the best parameters seen.  The frozen
+        validation slice is kept for the feedback rollback gate.
         """
         cfg = self.config
-        rng = np.random.RandomState(cfg.seed)
+        # Independent streams: training, split, validation negatives.
+        rng = np.random.RandomState(cfg.seed + 101)
+        split_rng = np.random.RandomState(cfg.seed + 202)
+        val_rng = np.random.RandomState(cfg.seed + 303)
+        raw_pairs = self._validate_pairs(
+            np.array(list(train_pairs), dtype=np.int64)
+            if len(train_pairs) else np.empty((0, 2), dtype=int),
+            "train_pairs")
         positives = np.array(sorted({(min(a, b), max(a, b))
-                                     for a, b in train_pairs
+                                     for a, b in raw_pairs.tolist()
                                      if a != b}), dtype=int)
         if len(positives) == 0:
             raise ValueError("no training fact pairs for GNN link prediction")
+        forbidden_raw = self._validate_pairs(
+            np.array(list(forbidden_pairs), dtype=np.int64)
+            if forbidden_pairs else np.empty((0, 2), dtype=int),
+            "forbidden_pairs")
         forbidden = {(min(a, b), max(a, b)) for a, b in
-                     list(train_pairs) + list(forbidden_pairs or [])}
+                     raw_pairs.tolist() + forbidden_raw.tolist()}
+        self._forbidden_pairs = set(forbidden)
+        if query_features is not None:
+            query_features = self._validate_query_features(query_features)
+        anchor_idx = (None if anchor_indices is None else
+                      self._validate_indices(anchor_indices, "anchor_indices"))
 
-        order = rng.permutation(len(positives))
-        n_val = int(round(len(positives) * cfg.val_fraction))
-        n_val = min(max(n_val, 1), len(positives) - 1) if len(positives) > 4 else 0
+        order = split_rng.permutation(len(positives))
+        if cfg.val_fraction <= 0 or len(positives) <= 4:
+            n_val = 0
+        else:
+            n_val = int(round(len(positives) * cfg.val_fraction))
+            n_val = min(max(n_val, 1), len(positives) - 1)
         val_pairs = positives[order[:n_val]] if n_val else positives[:0]
         fit_pairs = positives[order[n_val:]] if n_val else positives
+        # Fixed validation negatives: sampled once, never resampled, and
+        # drawn from their own stream so eval cannot perturb training.
+        val_negatives = (self._sample_negatives(val_pairs, forbidden, val_rng)
+                         if n_val else np.empty((0, 2), dtype=int))
+        self._val_pairs_fixed = val_pairs.copy() if n_val else None
+        self._val_negatives_fixed = val_negatives.copy() if n_val else None
 
         adam_m = {k: np.zeros_like(v) for k, v in self.params.items()}
         adam_v = {k: np.zeros_like(v) for k, v in self.params.items()}
-        best_auc, best_params, stale = -1.0, None, 0
+        decay_names = {"W_in", "doc_emb"} | {f"W_{i}"
+                                             for i in range(cfg.layers)}
+        best_auc, best_params, best_epoch = -1.0, None, None
+        stale, last_eval_epoch = 0, 0
         self.history = []
-        anchor_idx = (None if anchor_indices is None
-                      else np.asarray(anchor_indices, dtype=int))
         for epoch in range(1, cfg.epochs + 1):
             loss, grads = self.loss_and_grads(
                 fit_pairs, forbidden, rng, query_features=query_features,
                 anchor_indices=anchor_idx)
+            if not np.isfinite(loss):
+                if best_params is not None:
+                    self.params = best_params
+                self.history.append({"epoch": epoch, "loss": float(loss),
+                                     "diverged": True,
+                                     "restored_epoch": best_epoch})
+                break
+            _clip_grads(grads, list(self.params))
             # Cosine LR schedule to min_lr_ratio * lr.
             if cfg.lr_schedule == "cosine" and cfg.epochs > 1:
                 frac = (epoch - 1) / (cfg.epochs - 1)
@@ -587,20 +1155,28 @@ class RelationGNN:
             else:
                 lr_now = cfg.lr
             for name, param in self.params.items():
-                grad = grads[name]
+                grad = grads.get(name)
+                if grad is None:
+                    continue
+                if name in decay_names and cfg.weight_decay:
+                    # AdamW: decoupled decay, not through the gradient.
+                    param -= lr_now * cfg.weight_decay * param
                 adam_m[name] = 0.9 * adam_m[name] + 0.1 * grad
                 adam_v[name] = 0.999 * adam_v[name] + 0.001 * grad ** 2
                 m_hat = adam_m[name] / (1.0 - 0.9 ** epoch)
                 v_hat = adam_v[name] / (1.0 - 0.999 ** epoch)
                 param -= lr_now * m_hat / (np.sqrt(v_hat) + 1e-8)
+            np.clip(self.params["log_scale"], _LOG_SCALE_MIN, _LOG_SCALE_MAX,
+                    out=self.params["log_scale"])
             if epoch == 1 or epoch % 10 == 0 or epoch == cfg.epochs:
-                auc = (self._link_auc(val_pairs, forbidden, rng)
+                z_now, _ = self._forward()  # one forward for AUC + stats
+                auc = (self._link_auc(val_pairs, forbidden, val_rng,
+                                      negatives=val_negatives, z=z_now)
                        if n_val else float("nan"))
-                z_now = self.encode_docs()
                 sample = z_now[:min(300, self.n_docs)]
-                mean_cos = float((sample @ sample.T).sum()
-                                 / max(len(sample) * (len(sample) - 1), 1)
-                                 - len(sample) / max(len(sample) * (len(sample) - 1), 1))
+                denom = max(len(sample) * (len(sample) - 1), 1)
+                mean_cos = float(((sample @ sample.T).sum() - len(sample))
+                                 / denom)
                 record = {"epoch": epoch, "loss": round(loss, 4),
                           "lr": round(float(lr_now), 6),
                           "doc_mean_cos": round(mean_cos, 4),
@@ -609,18 +1185,22 @@ class RelationGNN:
                 if log:
                     log(f"gnn epoch {epoch} loss={loss:.4f} "
                         f"val_link_auc={record['val_link_auc']}")
-                if n_val:
-                    if auc > best_auc:
+                if n_val and np.isfinite(auc):
+                    if best_params is None or auc > best_auc + 1e-4:
                         best_auc, stale = auc, 0
+                        best_epoch = epoch
                         best_params = copy.deepcopy(self.params)
                     else:
-                        stale += 10  # patience counted in epochs
+                        stale += epoch - last_eval_epoch
                         if stale >= cfg.patience:
+                            last_eval_epoch = epoch
                             break
+                last_eval_epoch = epoch
         if best_params is not None:
             self.params = best_params
+            if self.history:
+                self.history[-1]["restored_epoch"] = best_epoch
         return self.history
-
 
     # ------------------------------------------- attention + feedback tune
     def fit_attention(self, query_features: np.ndarray,
@@ -631,29 +1211,80 @@ class RelationGNN:
         Relation-specific doc embeddings are frozen; only the attention
         projection learns, on training-side anchor docs: the attended
         mixture should score the anchor doc above a random other doc.
+        ``query_features`` rows are indexed by doc id (``(n_docs, d_in)``);
+        a legacy pre-sliced ``(len(anchor_indices), d_in)`` array aligned
+        with ``anchor_indices`` is also accepted when its length differs
+        from ``n_docs``.  Negatives are redrawn every step (never the
+        owner, never a forbidden pair); if the final loss on fixed
+        evaluation negatives is worse than the initial one, the
+        attention parameters roll back.
         """
+        if steps < 1 or lr <= 0:
+            raise ValueError("fit_attention needs steps >= 1 and lr > 0")
+        owners = self._validate_indices(anchor_indices, "anchor_indices")
+        qf = np.asarray(query_features, dtype=np.float64)
+        if qf.ndim != 2 or qf.shape[1] != self.d_in:
+            raise ValueError(
+                f"query_features must have shape (n, {self.d_in}), "
+                f"got {qf.shape}")
+        if qf.shape[0] == self.n_docs:
+            qf_rows = qf[owners]
+        elif qf.shape[0] == len(owners):
+            qf_rows = qf  # legacy pre-sliced, row k <-> owners[k]
+        else:
+            raise ValueError(
+                f"query_features has {qf.shape[0]} rows; expected n_docs="
+                f"{self.n_docs} (rows indexed by doc id) or "
+                f"len(anchor_indices)={len(owners)} (pre-sliced)")
         rng = np.random.RandomState(self.config.seed + 7)
         rel_embs = self.relation_doc_embeddings()
         names = [n for n in self.relation_names if n in rel_embs]
-        if not names or len(anchor_indices) == 0:
+        if not names or len(owners) == 0:
             return {"trained": False}
         rel_idx = [self.relation_names.index(n) for n in names]
         z_rel = np.stack([rel_embs[n] for n in names]).astype(np.float64)
-        q = (np.asarray(query_features, dtype=np.float64)
-             @ self.params["W_in"])
-        q /= np.maximum(np.linalg.norm(q, axis=1, keepdims=True), 1e-12)
-        owners = np.asarray(anchor_indices, dtype=int)
-        negs = np.array([rng.randint(0, self.n_docs) for _ in owners])
-        scale = float(np.exp(self.params["log_scale"][0]))
+        # Query projection computed once; normalised as at inference.
+        q, _, _ = _safe_normalise_rows(self._project_query(qf_rows))
+        scale = float(np.exp(np.clip(self.params["log_scale"][0],
+                                     _LOG_SCALE_MIN, _LOG_SCALE_MAX)))
         bias = float(self.params["bias"][0])
+        cos_pos = np.stack([np.sum(q * z_rel[r][owners], axis=1)
+                            for r in range(len(names))], axis=1)
+
+        def _alpha() -> np.ndarray:
+            logits = q @ self.params["W_att"][:, rel_idx] \
+                + self.params["b_att"][rel_idx]
+            logits = logits - logits.max(axis=1, keepdims=True)
+            exp = np.exp(logits)
+            return exp / exp.sum(axis=1, keepdims=True)
+
+        def _loss_with(negs: np.ndarray) -> float:
+            alpha = _alpha()
+            cos_neg = np.stack([np.sum(q * z_rel[r][negs], axis=1)
+                                for r in range(len(names))], axis=1)
+            s_pos = scale * np.sum(alpha * cos_pos, axis=1) + bias
+            s_neg = scale * np.sum(alpha * cos_neg, axis=1) + bias
+            scores = np.concatenate([s_pos, s_neg])
+            labels = np.concatenate([np.ones(len(owners)),
+                                     -np.ones(len(owners))])
+            return float(np.mean(np.logaddexp(0.0, -labels * scores)))
+
+        eval_owners, eval_negs = self._sample_anchor_negatives(
+            owners, self._forbidden_pairs,
+            np.random.RandomState(self.config.seed + 17))
+        if len(eval_owners) != len(owners):
+            eval_negs = (owners + 1) % max(self.n_docs, 1)
+        loss_before = _loss_with(eval_negs)
+        saved = {k: self.params[k].copy() for k in ("W_att", "b_att")}
         m = {k: np.zeros_like(self.params[k]) for k in ("W_att", "b_att")}
         v = {k: np.zeros_like(self.params[k]) for k in ("W_att", "b_att")}
-        loss = None
+        loss = loss_before
         for step in range(1, steps + 1):
-            alpha_full = self.attention_weights(query_features)
-            alpha = alpha_full[:, rel_idx]           # (n_anchor, R)
-            cos_pos = np.stack([np.sum(q * z_rel[r][owners], axis=1)
-                                for r in range(len(names))], axis=1)
+            _, negs = self._sample_anchor_negatives(
+                owners, self._forbidden_pairs, rng)
+            if len(negs) != len(owners):
+                negs = (owners + 1) % max(self.n_docs, 1)
+            alpha = _alpha()
             cos_neg = np.stack([np.sum(q * z_rel[r][negs], axis=1)
                                 for r in range(len(names))], axis=1)
             s_pos = scale * np.sum(alpha * cos_pos, axis=1) + bias
@@ -667,60 +1298,131 @@ class RelationGNN:
                               + d[len(owners):, None] * cos_neg)
             dlogits = alpha * (dalpha - np.sum(dalpha * alpha, axis=1,
                                                keepdims=True))
-            q_raw = np.asarray(query_features, dtype=np.float64) @ self.params["W_in"]
             grads = {"W_att": np.zeros_like(self.params["W_att"]),
                      "b_att": np.zeros_like(self.params["b_att"])}
-            grads["W_att"][:, rel_idx] = q_raw.T @ dlogits
+            grads["W_att"][:, rel_idx] = q.T @ dlogits
             grads["b_att"][rel_idx] = dlogits.sum(axis=0)
+            _clip_grads(grads, list(grads))
             for k in ("W_att", "b_att"):
                 m[k] = 0.9 * m[k] + 0.1 * grads[k]
                 v[k] = 0.999 * v[k] + 0.001 * grads[k] ** 2
                 self.params[k] -= lr * (m[k] / (1 - 0.9 ** step)) / (
                     np.sqrt(v[k] / (1 - 0.999 ** step)) + 1e-8)
-        return {"trained": True, "loss": round(float(loss), 4),
-                "relations": names}
+        loss_after = _loss_with(eval_negs)  # final params, fixed negatives
+        rolled_back = not np.isfinite(loss_after) or loss_after > loss_before
+        if rolled_back:
+            for k in ("W_att", "b_att"):
+                self.params[k] = saved[k]
+            loss_after = loss_before
+        return {"trained": True, "loss": round(float(loss_after), 4),
+                "loss_before": round(float(loss_before), 4),
+                "rolled_back": rolled_back, "relations": names}
+
+    def _feedback_loss(self, query_feature: np.ndarray,
+                       pos: np.ndarray, neg: np.ndarray) -> float:
+        """Feedback-only loss (no weight decay / category / anchor terms)
+        under the canonical score — the finetune rollback criterion."""
+        scores = self.score_query_docs(
+            query_feature, np.concatenate([pos, neg]))
+        labels = np.concatenate([np.ones(len(pos)), -np.ones(len(neg))])
+        weights = np.empty(len(labels))
+        if len(pos) and len(neg):
+            weights[:len(pos)] = 0.5 / len(pos)
+            weights[len(pos):] = 0.5 / len(neg)
+        else:
+            weights[:] = 1.0 / len(labels)
+        return self.config.feedback_weight * float(np.sum(
+            weights * np.logaddexp(0.0, -labels * scores)))
 
     def finetune_feedback(self, query_feature: np.ndarray,
                           used: list[int], rejected: list[int],
-                          steps: int = 25, lr: float = 0.005) -> dict:
+                          steps: int = 25, lr: float = 0.02) -> dict:
         """Incremental GNN fine-tune from one learn() feedback event.
 
-        Small Adam steps on the feedback-prediction loss only (link
-        pairs empty): used docs pull toward the query, rejected push
-        away, through the full encoder — not just affinity counters.
+        Plain SGD with global-norm clipping — not Adam, whose
+        sign-like steps would move every parameter by ~lr per step and
+        erase prior training from a single click.  Only ``W_in`` and
+        the involved documents' ``doc_emb`` rows update; scalar heads
+        (``log_scale``/``bias``/``W_fb``/``b_fb``), ``W_cat`` and the
+        attention head are frozen, and neither the category head nor
+        weight decay runs, so the loss cannot drop through parameters
+        ranking never sees.  An L2 anchor (lambda=1) to the
+        pre-feedback parameters limits drift.
+
+        Rollback gate, evaluated on the *final* parameters: the
+        feedback-only loss must improve, and validation link AUC on
+        the fixed slice frozen by ``fit`` (when available) must not
+        drop by more than 0.01.  Otherwise all parameters restore.
         """
-        if not used and not rejected:
+        if steps < 1 or lr <= 0:
+            raise ValueError("finetune_feedback needs steps >= 1 and lr > 0")
+        pos = self._validate_indices(used or [], "used")
+        neg = self._validate_indices(rejected or [], "rejected")
+        if set(pos.tolist()) & set(neg.tolist()):
+            raise ValueError("doc in both used and rejected")
+        if len(pos) == 0 and len(neg) == 0:
             return {"steps": 0}
+        qf = np.asarray(query_feature, dtype=np.float64).reshape(-1)
+        if qf.shape != (self.d_in,):
+            raise ValueError(
+                f"query_feature must have shape ({self.d_in},), got {qf.shape}")
         rng = np.random.RandomState(self.config.seed + 11)
         anchor_params = {k: v.copy() for k, v in self.params.items()}
-        m = {k: np.zeros_like(v) for k, v in self.params.items()}
-        v = {k: np.zeros_like(v) for k, v in self.params.items()}
-        first = last = None
-        for step in range(1, steps + 1):
-            loss, grads = self.loss_and_grads(
+        involved = np.unique(np.concatenate([pos, neg]))
+        first = self._feedback_loss(qf, pos, neg)
+        val_before = None
+        if self._val_pairs_fixed is not None and len(self._val_pairs_fixed):
+            val_before = self._link_auc(
+                self._val_pairs_fixed, self._forbidden_pairs, rng,
+                negatives=self._val_negatives_fixed)
+        for _step in range(steps):
+            _loss, grads = self.loss_and_grads(
                 np.empty((0, 2), dtype=int), set(), rng,
-                feedback_query=np.asarray(query_feature, dtype=np.float64),
-                feedback_pos=list(used), feedback_neg=list(rejected))
-            if first is None:
-                first = loss
-            last = loss
-            for name, param in self.params.items():
-                if name in ("W_att", "b_att"):
-                    continue
-                grad = grads.get(name)
-                if grad is None:
-                    continue
-                # L2 anchoring to pre-feedback params (anti-catastrophic
-                # forgetting) + replay via anchor keeps old knowledge.
-                grad = grad + 0.01 * (param - anchor_params[name])
-                m[name] = 0.9 * m[name] + 0.1 * grad
-                v[name] = 0.999 * v[name] + 0.001 * grad ** 2
-                param -= lr * (m[name] / (1 - 0.9 ** step)) / (
-                    np.sqrt(v[name] / (1 - 0.999 ** step)) + 1e-8)
-        rolled_back = False
-        if last is not None and first is not None and last > first:
-            self.params = anchor_params  # rollback gate
-            rolled_back = True
-        return {"steps": steps, "loss_before": round(float(first), 4),
-                "loss_after": round(float(last), 4),
-                "rolled_back": rolled_back}
+                feedback_query=qf, feedback_pos=pos.tolist(),
+                feedback_neg=neg.tolist(), apply_cat=False)
+            # Restrict the update surface, then anchor + clip.
+            update = {"W_in": grads["W_in"]
+                      + 1.0 * (self.params["W_in"] - anchor_params["W_in"])}
+            if self.config.query_adapter:
+                update["W_q"] = grads["W_q"] + 1.0 * (
+                    self.params["W_q"] - anchor_params["W_q"])
+            if self.config.use_doc_emb:
+                doc_grad = np.zeros_like(self.params["doc_emb"])
+                # Frozen (judged) docs never move, even if feedback
+                # names them.
+                involved = involved[~self._frozen_docs[involved]]
+                doc_grad[involved] = (
+                    grads["doc_emb"][involved]
+                    + 1.0 * (self.params["doc_emb"][involved]
+                             - anchor_params["doc_emb"][involved]))
+                update["doc_emb"] = doc_grad
+            _clip_grads(update, list(update), max_norm=1.0)
+            for name, grad in update.items():
+                self.params[name] -= lr * grad
+        last = self._feedback_loss(qf, pos, neg)  # final parameters
+        val_after = None
+        if val_before is not None:
+            val_after = self._link_auc(
+                self._val_pairs_fixed, self._forbidden_pairs, rng,
+                negatives=self._val_negatives_fixed)
+        # Trust region: one feedback event must not move the encoder
+        # arbitrarily far, even if the single-sample loss improves
+        # (a huge lr can "win" the sample by destroying the space).
+        drift = math.sqrt(sum(
+            float(np.sum((self.params[k] - anchor_params[k]) ** 2))
+            for k in ("W_in", "W_q", "doc_emb")))
+        rolled_back = (not np.isfinite(last) or last >= first
+                       or drift > 2.0
+                       or (val_after is not None
+                           and val_after < val_before - 0.01))
+        if rolled_back:
+            self.params = anchor_params
+            last = first
+            val_after = val_before
+        result = {"steps": steps, "loss_before": round(float(first), 4),
+                  "loss_after": round(float(last), 4),
+                  "rolled_back": rolled_back}
+        if val_before is not None:
+            result["val_auc_before"] = round(float(val_before), 4)
+            result["val_auc_after"] = round(float(val_after), 4)
+        return result

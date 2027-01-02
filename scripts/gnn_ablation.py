@@ -62,7 +62,11 @@ def run_seed(documents, rounds: int, seed: int, epochs: int) -> dict:
             "gnn_history": (model["gnn"].get("history")
                             if enabled else None),
         }
-        if enabled:
+        if name == "GNN+兜底":
+            # Pure-GNN / feature-alone / PPR / vector arms are read off
+            # the trained core arm only.  (Previously every enabled arm
+            # overwrote them, so "pure GNN" silently reported the last
+            # arm -- the frozen-random encoder.)
             scores = (retriever.gnn.encode_query(retriever._gnn_query_input(retriever.query_emb))
                       @ retriever.gnn_doc_emb.T).astype(np.float32)
             np.fill_diagonal(scores, -1e9)

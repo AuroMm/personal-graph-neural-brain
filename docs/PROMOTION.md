@@ -19,7 +19,7 @@ pip install "git+https://github.com/AuroMm/personal-graph-neural-brain.git" && p
 我把反洗钱图神经网络那套搬到了个人智能体上：实体、关系、传播、种子扩散、
 研判反馈。装上这个技能，智能体先自动识别你的记忆/技能/笔记，同意后全部建图
 训练，干活前查图、干完喂反馈，还会定期去GitHub学AI Agent新打法。
-越用越懂你。本地优先，不用密钥。李靖提出，开源MIT。
+本地优先，无需密钥。李靖提出，开源 MIT。
 
 ## Announcement (EN)
 I transferred AML graph-neural-network training to personal agents:

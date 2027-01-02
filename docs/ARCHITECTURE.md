@@ -1,6 +1,6 @@
 # Architecture
 
-Current implementation, as of version 0.6.0. The trainable GNN
+Current implementation, as of version 0.7.0. The trainable GNN
 (`src/pgnr/gnn.py`) is the core engine; PPR/APPNP are retained as
 initialisation/control features, BM25/vector as seed recall and
 cold-start fallback. Where this document and the code disagree, the

@@ -1,6 +1,6 @@
 # API reference
 
-Version 0.6.0. Signatures below match the code; where they disagree,
+Version 0.7.0. Signatures below match the code; where they disagree,
 the code wins.
 
 ## Python API (`from pgnr import ...`)

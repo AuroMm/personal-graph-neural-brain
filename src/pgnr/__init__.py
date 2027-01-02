@@ -10,7 +10,7 @@ know its person better with every task.
 记忆全部建图训练，干活前查上下文，干完喂反馈，越用越懂主人。
 """
 
-__version__ = "0.6.0"
+__version__ = "0.7.0"
 
 from .corpus import Document, load_markdown_corpus
 from .discovery import bundled_seed_skills, discover, install_skill, onboard

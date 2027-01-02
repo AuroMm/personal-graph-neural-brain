@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.6.0 — 2027-01-02
+## 0.7.0 — 2027-01-02
 
 Blockwise similarity edges (no dense nd x nd matrix), temporal same-day
 edges, person nodes (@mentions / Capitalised Names), optional

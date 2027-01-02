@@ -86,7 +86,7 @@ def test_onboard_cli_requires_consent_for_explicit_source():
 
 def test_http_non_loopback_requires_token_and_limits():
     from pgnr.http_server import clamp_top_k, is_loopback, serve
-    assert is_loopback("127.0.0.1") and is_loopback("localhost")
+    assert is_loopback("127.0.0.1") and not is_loopback("localhost")  # literal only
     assert not is_loopback("0.0.0.0")
     assert clamp_top_k(9999) == 50 and clamp_top_k(0) == 1
     old = os.environ.pop("PGNR_TOKEN", None)
@@ -124,11 +124,16 @@ def test_github_ingest_validates_and_refuses_archived():
 
         def ok_fetcher(url):
             if "api.github.com" in url:
-                return json.dumps({"archived": False}).encode()
+                return json.dumps({"archived": False, "full_name": "acme/agent",
+                                   "stargazers_count": 30000,
+                                   "license": {"spdx_id": "MIT"},
+                                   "pushed_at": "2027-01-01T00:00:00Z",
+                                   "description": "agent framework",
+                                   "topics": ["agent"]}).encode()
             return b"# Agent\n" + b"x" * 500_000  # oversized: capped
 
         note = ingest_repo_note("acme/agent", tmp, fetcher=ok_fetcher)
-        assert note.exists() and len(note.read_text()) <= 20_500
+        assert note.exists() and len(note.read_text()) <= 20_600
 
 
 def test_export_graph_escapes_script_close():

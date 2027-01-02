@@ -1,6 +1,6 @@
 # Compatibility: which agents can install this?
 
-Honest matrix. "Install" means the agent can discover the person's
+Compatibility matrix. "Install" means the agent can discover the person's
 material, train, and use the brain in its loop.
 
 Every route carries a verification status — no route is claimed working in
@@ -44,7 +44,7 @@ Requirements for full mode: Python ≥ 3.10 with NumPy/SciPy/scikit-learn,
 file access to the person's material, and a writable state directory.
 No GPU, no API key, no network for the core (the GNN trains locally on
 CPU); GitHub learning (`pgnr learn search/ingest`) is the explicit
-network exception. Current version: 0.6.0.
+network exception. Current version: 0.7.0.
 
 The universal fallback is the HTTP API: if it can POST JSON, it can use
 the brain.

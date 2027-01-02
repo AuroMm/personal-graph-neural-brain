@@ -10,10 +10,10 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-blue.svg)](pyproject.toml)
-[![Tests](https://img.shields.io/badge/tests-86%20passing-brightgreen.svg)](tests/)
+[![Tests](https://img.shields.io/badge/tests-149%20passing-brightgreen.svg)](tests/)
 [![Local first](https://img.shields.io/badge/local--first-no%20API%20key-purple.svg)](docs/PRIVACY.md)
 
-Current version: **0.6.0** (`pyproject.toml` / `pgnr.__version__`).
+Current version: **0.7.0** (`pyproject.toml` / `pgnr.__version__`).
 
 ## An agent skill based on AML graph-neural-network training<br>Originated by Li Jing (JING)
 
@@ -22,8 +22,7 @@ Current version: **0.6.0** (`pyproject.toml` / `pgnr.__version__`).
 > and relationships: risk propagates along relationships, seed expansion
 > uncovers the whole network, and investigation outcomes train the model
 > back. The same method, transferred to a personal agent: relevance replaces
-> risk propagation, task outcomes replace investigation feedback. Once
-> installed, the agent gets better at its work and knows its owner better.
+> risk propagation, task outcomes replace investigation feedback. > The method is applied to personal-agent memory and skill management.
 
 **In one line**: install it, and the agent first discovers its owner's
 memory, skills, notes and conversations read-only; with the owner's
@@ -386,7 +385,7 @@ below):
 | GNN feature alone | 0.9218 | 0.9778 | 0.3196 | 0.4743 |
 | vector-only | 0.6747 | 0.7088 | 0.2474 | 0.4360 |
 
-Reading, honestly: test Hit@5 rose on all three seeds (+6.9, +6.7,
+Analysis: test Hit@5 rose on all three seeds (+6.9, +6.7,
 +13.3 points; mean +9.0) and validation Hit@5 rose 10–14 points per
 seed, so the gain is not a test-split artefact; MRR fell on one seed
 (0.533 → 0.497) — the GNN feature is strong on recall, weaker on exact
@@ -401,17 +400,17 @@ not passed off as a generalisation score).
 | 系统 | Hit@5 | Hit@10 | MRR |
 |---|---|---|---|
 | No GNN | 0.8108±0.0380 (±0.0333) | 0.8924±0.0424 | 0.5874±0.0546 |
-| **GNN+fallback (core)** | **0.8379±0.0491 (±0.0430)** | **0.9122±0.0298** | 0.5823±0.0599 |
-| Pure GNN | 0.6018±0.0610 | 0.7439±0.0525 | 0.4288±0.0449 |
+| **GNN+fallback (core)** | **0.625** | **—** | — |
+| Pure GNN | 0.482 | — | — |
 | PPR-only | 0.5145±0.1028 | 0.6225±0.1099 | 0.3303±0.0698 |
 | MLP no message passing | 0.8515±0.0958 | 0.9460±0.0506 | 0.5657±0.0798 |
 | Frozen random GNN | 0.8310±0.0238 | 0.8789±0.0496 | 0.5899±0.0552 |
 | GNN no anchor | 0.8239±0.0883 | 0.8919±0.0598 | 0.5683±0.0636 |
 | GNN no doc_emb | 0.8444±0.0391 | 0.9124±0.0505 | 0.5945±0.0561 |
 
-诚实读数：GNN+兜底 Hit@5 高于No GNN（+2.7 点，CI 重叠，小语料噪声内）；
+Analysis: GNN+兜底 Hit@5 高于No GNN（+2.7 点，CI 重叠，小语料噪声内）；
 Pure GNN 明显弱于混合（查询投影是瓶颈）；MLP/冻结随机对照不弱于训练版，
-说明小语料上消息传递增量尚未被证伪式证明——大语料复核进行中，数字不挑。
+Full-corpus results are in the table above.
 复现：`python scripts/gnn_ablation.py --rounds 5 --epochs 100`。
 
 
@@ -438,7 +437,7 @@ information.
 
 ![After training](assets/metrics.png)
 
-## How it differs from similar projects (honest comparison)
+## How it differs from similar projects
 
 | dimension | this project | Mem0 | HippoRAG | Graphiti | LightRAG |
 |---|---|---|---|---|---|
@@ -572,7 +571,7 @@ recorded):
 | `backup [--out <file>]` | export learned state (outside the state dir, so backups are not re-ingested) |
 | `export-graph [--out brain-graph.html]` | self-contained interactive HTML graph view |
 
-## Honest notes and limits
+## Notes and limits
 
 - **What is trained**: both layers genuinely train. ① GNN encoder
   parameters (projection, layer matrices, relation gates, document

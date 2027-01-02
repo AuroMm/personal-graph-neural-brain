@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "personal-graph-neural-retrieval"
-version = "0.6.0"
+version = "0.7.0"
 description = "An agent skill based on anti-money-laundering graph-neural-network training, originated by Li Jing (JING): everything a personal agent knows goes into a typed graph, and the agent gets to know its person better with every task."
 readme = "README.md"
 license = { text = "MIT" }
