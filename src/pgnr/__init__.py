@@ -14,11 +14,16 @@ __version__ = "0.6.0"
 
 from .corpus import Document, load_markdown_corpus
 from .discovery import bundled_seed_skills, discover, install_skill, onboard
+from .ingest_feedback import (cluster_entities, estimate_ingest,
+                              mcp_config_snippet, write_mcp_config)
 from .personal import PersonalBrain, load_personal_sources
 from .pipeline import GraphRetriever, SearchConfig, retrieval_metrics, write_run_outputs
+from .trust import TRUST_LEVELS, assess_injection_risk, trust_for_source
 
 __all__ = [
     "Document", "load_markdown_corpus", "load_personal_sources",
     "GraphRetriever", "SearchConfig", "PersonalBrain", "discover", "onboard", "install_skill", "bundled_seed_skills",
     "retrieval_metrics", "write_run_outputs", "__version__",
+    "TRUST_LEVELS", "assess_injection_risk", "trust_for_source",
+    "cluster_entities", "estimate_ingest", "mcp_config_snippet", "write_mcp_config",
 ]

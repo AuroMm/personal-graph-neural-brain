@@ -18,10 +18,15 @@ Method (see docs/ARCHITECTURE.md for the full derivation)
 6.  Configuration search: local perturbation around the incumbent best,
     multi-configuration PPR ensembles, and global exploration.
 
-Honesty note: this is graph propagation + learned reranking + parameter
-search.  It is *not* back-propagation training of a neural network, and the
-README says so.  docs/ARCHITECTURE.md explains how to swap the propagation
-core for a trainable GNN (GCN / GraphSAGE / GAT) when labelled data exists.
+Honesty note: the core above is graph propagation + learned reranking +
+parameter search, not back-propagation.  An optional trainable
+relation-aware graph encoder (``pgnr.gnn``, pure NumPy, hand-written
+backprop, link-prediction objective on known fact edges) can add one
+extra reranker feature when ``SearchConfig.gnn_enabled`` is on; it
+coexists with propagation rather than replacing it, and its feature
+weight is learned on validation queries like every other feature.
+See docs/EVALUATION.md for the with/without ablation that decides the
+default.
 
 Evaluation protocol: by default fact edges are split in half.  Only the
 training half enters the graph; relevance is judged on the held-out half, and
@@ -49,6 +54,7 @@ from sklearn.feature_extraction.text import TfidfVectorizer
 from sklearn.preprocessing import normalize
 
 from .corpus import Document, chunk_document
+from .gnn import GNNConfig, RelationGNN
 
 TOKEN_PATTERN = r"(?u)[a-zA-Z][a-zA-Z0-9_\-]{1,}|[\u4e00-\u9fff]{2,4}"
 _TOKEN_RE = re.compile(r"[a-zA-Z][a-zA-Z0-9_\-]{1,}|[\u4e00-\u9fff]{2,4}")
@@ -147,6 +153,34 @@ class SearchConfig:
     tools: list[str] = field(default_factory=list)
     embedding_backend: str = "tfidf"   # "tfidf" | "sentence-transformers"
     embedding_model: str = "sentence-transformers/all-MiniLM-L6-v2"
+    # Hub-node degree penalty: propagation mass arriving at a node is
+    # scaled by degree ** -hub_penalty before row renormalisation, so
+    # mega-hubs (a category or entity linked to everything) cannot
+    # dominate every query.  Set hub_penalty_enabled=False to ablate.
+    hub_penalty: float = 0.5
+    hub_penalty_enabled: bool = True
+    # Time decay: a document's ranking/propagation weight halves every
+    # time_half_life_days of age (age measured from the newest document
+    # in the corpus, so runs are reproducible).  Documents without an
+    # mtime never decay.  Set time_decay_enabled=False to ablate.
+    time_half_life_days: float = 180.0
+    time_decay_enabled: bool = True
+    # Trainable relation-aware graph encoder (pgnr.gnn).  When on, it is
+    # trained by link prediction on the graph's fact edges (the
+    # doc-doc-fact relation itself is excluded from its message passing,
+    # and held-out judged pairs are excluded from its negative sampling),
+    # and contributes a "gnn" reranker feature.  Default decided by the
+    # ablation in docs/EVALUATION.md (scripts/gnn_ablation.py).
+    # Default on: 3-seed ablation on the bundled corpus, mean test
+    # Hit@5 0.7866 -> 0.8762 (docs/EVALUATION.md).  Set False to ablate.
+    gnn_enabled: bool = True
+    gnn_hidden_dim: int = 64
+    gnn_layers: int = 2
+    gnn_epochs: int = 300
+    gnn_lr: float = 0.01
+    # Query-anchor loss weight; 1.0 chosen on validation queries in the
+    # ablation (0.0 collapses the query projection, see EVALUATION.md).
+    gnn_anchor_weight: float = 1.0
 
 
 class GraphRetriever:
@@ -293,6 +327,11 @@ class GraphRetriever:
             graph_pairs, relevance_pairs = shuffled[:half], shuffled[half:]
         for a, b in graph_pairs:
             add("doc-doc-fact", a, b)
+        # Kept for the optional GNN encoder: graph pairs are its link-
+        # prediction positives; held-out pairs are forbidden negatives.
+        self.graph_fact_pairs = list(graph_pairs)
+        self.held_out_fact_pairs = ([] if cfg.protocol == "transductive"
+                                    else list(relevance_pairs))
         # Inferred similarity edges: separate relation, capped weight in the
         # presets, so text similarity can help propagation travel without
         # ever masquerading as an explicit cross-reference (fact edge).
@@ -435,6 +474,22 @@ class GraphRetriever:
         self.category_relevance = (self.labels[None, :] == self.labels[:, None])
         np.fill_diagonal(self.category_relevance, False)
 
+        # --- optional trainable relation-aware encoder --------------------
+        self.gnn: RelationGNN | None = None
+        self.gnn_doc_emb: np.ndarray | None = None
+        if cfg.gnn_enabled and self.graph_fact_pairs:
+            self.gnn = RelationGNN(
+                self.node_emb, self.edge_src, self.edge_dst, self.edge_type,
+                RELATION_ORDER, nd,
+                GNNConfig(hidden_dim=cfg.gnn_hidden_dim,
+                          layers=cfg.gnn_layers, epochs=cfg.gnn_epochs,
+                          lr=cfg.gnn_lr, seed=cfg.seed,
+                          anchor_weight=cfg.gnn_anchor_weight))
+            self.gnn.fit(self.graph_fact_pairs,
+                         forbidden_pairs=self.held_out_fact_pairs,
+                         query_features=self.query_emb)
+            self.gnn_doc_emb = self.gnn.encode_docs()
+
     def _fact_pairs(self) -> list[tuple[int, int]]:
         """Explicit cross-references: a document naming another's file stem."""
         stem_to_docs: dict[str, list[int]] = defaultdict(list)
@@ -521,9 +576,38 @@ class GraphRetriever:
         return normalize(self.svd.transform(x)).astype(np.float32)
 
     # ------------------------------------------------------------- graph ops
+    def time_decay_factors(self) -> np.ndarray:
+        """Per-document freshness factor in (0, 1]; 1.0 = newest / unknown.
+
+        Age is measured from the newest mtime in the corpus (not wall
+        clock), so the same corpus always produces the same factors.
+        Documents without an mtime do not decay.
+        """
+        cfg = self.config
+        factors = np.ones(self.nd, dtype=np.float64)
+        if not cfg.time_decay_enabled or cfg.time_half_life_days <= 0:
+            return factors
+        mtimes = np.array([d.mtime or 0.0 for d in self.documents])
+        newest = mtimes.max() if len(mtimes) else 0.0
+        if newest <= 0:
+            return factors
+        known = mtimes > 0
+        age_days = np.maximum(newest - mtimes[known], 0.0) / 86400.0
+        factors[known] = 0.5 ** (age_days / cfg.time_half_life_days)
+        return factors
+
     def adjacency(self, relation_weights: list[float] | None) -> csr_matrix:
-        """Row-normalised weighted adjacency for a relation-weight vector."""
-        key = "uniform" if relation_weights is None else ",".join(f"{w:.4f}" for w in relation_weights)
+        """Row-normalised weighted adjacency for a relation-weight vector.
+
+        With the hub penalty on (default), each destination column is
+        scaled by degree ** -hub_penalty before renormalisation: mass
+        flowing into a high-degree hub is discounted, the same
+        degree-normalisation idea as GCN's D^-1/2 A D^-1/2.
+        """
+        cfg = self.config
+        hub = cfg.hub_penalty if cfg.hub_penalty_enabled else 0.0
+        key = ("uniform" if relation_weights is None
+               else ",".join(f"{w:.4f}" for w in relation_weights)) + f"|hub={hub}"
         if key in self._adjacency_cache:
             return self._adjacency_cache[key]
         if relation_weights is None:
@@ -533,8 +617,12 @@ class GraphRetriever:
             weights = padded[self.edge_type]
         adj = csr_matrix((weights, (self.edge_src, self.edge_dst)), shape=(self.n_nodes, self.n_nodes))
         adj = adj.maximum(adj.T)
-        degree = np.asarray(adj.sum(axis=1)).ravel()
+        degree = np.asarray(adj.sum(axis=1)).ravel().astype(np.float64)
         degree[degree == 0] = 1.0
+        if hub:
+            adj = (adj @ diags(degree ** -hub)).tocsr()
+            degree = np.asarray(adj.sum(axis=1)).ravel().astype(np.float64)
+            degree[degree == 0] = 1.0
         normalised = (diags(1.0 / degree) @ adj).tocsr()
         self._adjacency_cache[key] = normalised
         while len(self._adjacency_cache) > 8:  # bounded: evict oldest
@@ -548,8 +636,10 @@ class GraphRetriever:
         topk = int(min(topk, self.nd))
         seed = np.zeros((rows, self.n_nodes), dtype=np.float32)
         top = np.argpartition(-seed_scores, topk - 1, axis=1)[:, :topk]
+        decay = self.time_decay_factors()
         for i in range(rows):
-            seed[i, top[i]] = np.maximum(seed_scores[i, top[i]], 0) + 1e-6
+            # Fresher seeds inject more propagation mass than stale ones.
+            seed[i, top[i]] = (np.maximum(seed_scores[i, top[i]], 0) + 1e-6) * decay[top[i]]
         seed /= seed.sum(axis=1, keepdims=True)
         current, out = seed.copy(), alpha * seed.copy()
         for hop in range(hops):
@@ -640,6 +730,22 @@ class GraphRetriever:
         if mask_self:
             np.fill_diagonal(appnp, -1e9)
         rank["appnp2"] = rank_normalise(appnp)
+        # Trainable relation-aware encoder feature (pgnr.gnn), when on.
+        # getattr guards retrievers unpickled from caches predating it.
+        gnn = getattr(self, "gnn", None)
+        if gnn is not None and getattr(self, "gnn_doc_emb", None) is not None:
+            gnn_scores = (gnn.encode_query(query_emb)
+                          @ self.gnn_doc_emb.T).astype(np.float32)
+            if mask_self:
+                np.fill_diagonal(gnn_scores, -1e9)
+            rank["gnn"] = rank_normalise(gnn_scores)
+        # Time decay on the ranking side: every feature for a document is
+        # scaled by its freshness factor, so the combined score inherits
+        # exactly one decay factor (no double-counting across features).
+        decay = self.time_decay_factors().astype(np.float32)
+        if np.any(decay < 1.0):
+            rank = {k: (v * decay[None, :]).astype(np.float32)
+                    for k, v in rank.items()}
         return rank, mean_cos
 
     # --------------------------------------------------------------- search
@@ -818,6 +924,11 @@ class GraphRetriever:
             "baselines_test": baselines,
             "rounds_run": len(history),
             "seed": cfg.seed,
+            "gnn": ({"enabled": True,
+                     "relation_gates": self.gnn.relation_gates(),
+                     "history": self.gnn.history}
+                    if getattr(self, "gnn", None) is not None
+                    else {"enabled": False}),
         }
         return {"model": model, "history": history}
 

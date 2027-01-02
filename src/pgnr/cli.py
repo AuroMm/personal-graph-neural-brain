@@ -2,6 +2,7 @@
 
 Retrieval core:  ``pgnr train`` / ``pgnr query``
 Personal brain:  ``pgnr brain context|query|remember|feedback|profile|forget|train``
+Reports:         ``pgnr brain scan|growth|owner-model|doctor [--e2e]``
 """
 
 from __future__ import annotations
@@ -12,6 +13,7 @@ from pathlib import Path
 
 from .corpus import load_markdown_corpus
 from .discovery import discover, install_skill, onboard
+from .ingest_feedback import mcp_config_snippet, write_mcp_config
 from .personal import FACT_KINDS, PersonalBrain
 from .pipeline import GraphRetriever, SearchConfig, write_run_outputs
 
@@ -39,30 +41,86 @@ def _brain_parser(sub) -> None:
     p.add_argument("--task", required=True)
     p.add_argument("--top-k", type=int, default=6)
     p.add_argument("--token-budget", type=int, default=1800)
+    p.add_argument("--min-score", type=float, default=None,
+                   help="gate: return an empty pack below this top score")
+    p.add_argument("--min-confidence", type=float, default=None,
+                   help="gate: return an empty pack below this confidence")
+    p.add_argument("--include-seed-skills", action="store_true",
+                   help="let bundled seed skills compete at full weight "
+                        "(default: isolated/down-weighted)")
+    p.add_argument("--explore", action="store_true",
+                   help="reserve one slot for a low-exposure document "
+                        "(labelled exploration; default off)")
 
     p = common(actions.add_parser("query", help="rank material, with reasons"))
     p.add_argument("--query", required=True)
     p.add_argument("--top-k", type=int, default=8)
+    p.add_argument("--include-seed-skills", action="store_true",
+                   help="let bundled seed skills compete at full weight")
+    p.add_argument("--explore", action="store_true",
+                   help="reserve one slot for a low-exposure document "
+                        "(labelled exploration; default off)")
 
     p = common(actions.add_parser("remember", help="store an explicit fact/preference"))
     p.add_argument("--text", required=True)
     p.add_argument("--kind", choices=list(FACT_KINDS), default="fact")
+    # --fact-source, not --source: the common --source already means
+    # "corpus source directory" on every brain command.
+    p.add_argument("--fact-source", default="explicit",
+                   help="provenance tier: explicit|owner_file|learning_note|external")
+    p.add_argument("--valid-from", help="when the fact became true (date/time)")
+    p.add_argument("--supersedes", action="append", default=[],
+                   help="fact id or text substring this fact replaces; repeatable")
 
     p = common(actions.add_parser("feedback", help="learn from used/rejected documents"))
-    p.add_argument("--query", required=True)
+    p.add_argument("--query", default="",
+                   help="task/query (optional with --trace-id: the traced "
+                        "task is used)")
     p.add_argument("--used", action="append", default=[])
     p.add_argument("--rejected", action="append", default=[])
     p.add_argument("--outcome")
+    p.add_argument("--trace-id",
+                   help="trace_id from a context pack (implicit feedback)")
+    p.add_argument("--used-doc-id", action="append", default=[],
+                   help="doc_id actually cited from the traced pack; repeatable")
 
     common(actions.add_parser("profile", help="what the brain believes, and why"))
 
     p = common(actions.add_parser("forget", help="forget a fact or reset a topic"))
-    p.add_argument("--target", required=True)
+    p.add_argument("--target", default="",
+                   help="fact id or substring (omit with --revoke-source)")
+    # --revoke-source, not --source: the common --source already means
+    # "corpus source directory" on every brain command.
+    p.add_argument("--revoke-source",
+                   help="revoke every fact derived from this source")
+    p.add_argument("--verify", action="store_true",
+                   help="report residual references after forgetting")
 
     p = common(actions.add_parser("train", help="search retrieval weights on this corpus"))
     p.add_argument("--rounds", type=int, default=60)
     common(actions.add_parser("audit", help="memory governance audit"))
-    common(actions.add_parser("doctor", help="self-check gate"))
+    common(actions.add_parser("graph-health",
+                              help="isolated/ambiguous/near-duplicate report"))
+    common(actions.add_parser("merge-entities",
+                              help="cluster + merge entity aliases (reversible)"))
+    p = common(actions.add_parser("unmerge", help="undo entity alias merges"))
+    p.add_argument("--target",
+                   help="alias or canonical to unmerge (default: all)")
+    p = common(actions.add_parser("doctor", help="self-check gate"))
+    p.add_argument("--e2e", action="store_true",
+                   help="also run the end-to-end loop proof on isolated "
+                        "temporary state (write/recall/cite/learn/forget)")
+    for name, help_text in (
+            ("scan", "Brain Scan 认知体检： shareable markdown report"),
+            ("growth", "growth log 成长日志： period diff from state history"),
+            ("owner-model", "owner model 主人模型页： 项目/偏好/禁忌/口吻")):
+        p = common(actions.add_parser(name, help=help_text))
+        p.add_argument("--json", action="store_true",
+                       help="print structured JSON instead of markdown")
+        p.add_argument("--out", help="write the markdown report to this file")
+        if name == "growth":
+            p.add_argument("--days", type=int, default=30,
+                           help="growth window in days (default 30)")
     p = common(actions.add_parser("backup", help="export learned state"))
     p.add_argument("--out")
     p = common(actions.add_parser("note", help="extract preferences from a message"))
@@ -111,11 +169,22 @@ def main(argv: list[str] | None = None) -> int:
                      help="do not include the bundled seed skills")
     onb.add_argument("--yes", action="store_true",
                      help="confirm ingestion of the discovered sources")
+    onb.add_argument("--fast", action="store_true",
+                     help="skeleton ingest: title/category/entity graph only, "
+                          "skip full-text chunking + weight search; a later "
+                          "full onboard upgrades it (state survives)")
 
     inst = sub.add_parser("install", help="install SKILL.md + MCP config for an agent")
-    inst.add_argument("--target", required=True, help="agent skill directory")
+    inst.add_argument("--target", help="agent skill directory "
+                                       "(optional with --mcp-config)")
     inst.add_argument("--source", action="append", default=[])
     inst.add_argument("--state", default=".pgnr")
+    inst.add_argument("--mcp-config", action="store_true",
+                      help="print the standard mcpServers JSON snippet "
+                           "(pgnr-mcp + PGNR_SOURCES/PGNR_STATE env)")
+    inst.add_argument("--mcp-config-path",
+                      help="merge the snippet into this MCP config file "
+                           "without overwriting other servers")
 
     srv = sub.add_parser("serve", help="HTTP JSON API for any agent/framework")
     srv.add_argument("--host", default="127.0.0.1")
@@ -165,9 +234,38 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(discover(args.root or None, deep=args.deep), ensure_ascii=False, indent=1))
         return 0
     if args.command == "install":
-        print(json.dumps(install_skill(args.target, sources=args.source or None,
-                                       state_dir=args.state),
-                         ensure_ascii=False, indent=1))
+        if not args.target and not args.mcp_config and not args.mcp_config_path:
+            print("Nothing to install: pass --target <skill dir> and/or "
+                  "--mcp-config [--mcp-config-path <file>].")
+            return 2
+        sources = args.source or None
+        if sources is None:  # default: what onboard recorded for this state
+            config_file = Path(args.state).expanduser() / "config.json"
+            if config_file.exists():
+                try:
+                    sources = json.loads(
+                        config_file.read_text(encoding="utf-8")).get("sources") or None
+                except (json.JSONDecodeError, OSError):
+                    sources = None
+        if args.target:
+            print(json.dumps(install_skill(args.target, sources=sources,
+                                           state_dir=args.state),
+                             ensure_ascii=False, indent=1))
+        if args.mcp_config_path:
+            try:
+                result = write_mcp_config(args.mcp_config_path, sources=sources,
+                                          state_dir=args.state)
+            except ValueError as exc:
+                print(str(exc))
+                return 2
+            print(json.dumps({k: result[k] for k in
+                              ("written_to", "merged", "servers")},
+                             ensure_ascii=False, indent=1))
+        elif args.mcp_config:
+            # Pure snippet on stdout when no --target output precedes it,
+            # so it can be piped straight into an MCP config file.
+            print(json.dumps(mcp_config_snippet(sources, args.state),
+                             ensure_ascii=False, indent=2))
         return 0
     if args.command == "onboard":
         sources = args.source
@@ -200,10 +298,10 @@ def main(argv: list[str] | None = None) -> int:
                       "person's notes/skills/memory manually.")
                 return 1
         report = onboard(sources, args.state, train_rounds=args.rounds,
-                         include_seed=not args.no_seed)
+                         include_seed=not args.no_seed, fast=args.fast)
         print(json.dumps({k: report[k] for k in
-                          ("graph_stats", "trained", "maturity", "smoke_query",
-                           "elapsed_s", "config_path")},
+                          ("mode", "ingest_estimate", "graph_stats", "trained",
+                           "maturity", "smoke_query", "elapsed_s", "config_path")},
                          ensure_ascii=False, indent=1))
         print("smoke hits:", [h["doc_id"] for h in report["smoke_hits"]])
         return 0
@@ -223,26 +321,77 @@ def main(argv: list[str] | None = None) -> int:
         brain = PersonalBrain(sources, args.state)
         if args.action == "context":
             print(brain.context_pack(args.task, top_k=args.top_k,
-                                     token_budget=args.token_budget))
+                                     token_budget=args.token_budget,
+                                     min_score=args.min_score,
+                                     min_confidence=args.min_confidence,
+                                     explore=args.explore,
+                                     include_seed_skills=args.include_seed_skills))
         elif args.action == "query":
-            for rank, hit in enumerate(brain.rank(args.query, top_k=args.top_k), 1):
+            for rank, hit in enumerate(
+                    brain.rank(args.query, top_k=args.top_k,
+                               explore=args.explore,
+                               include_seed_skills=args.include_seed_skills), 1):
                 print(f"{rank}. [{hit['label']}] {hit['title']} ({hit['doc_id']}, "
-                      f"score={hit['score']}, boost={hit['personal_boost']})")
+                      f"score={hit['score']}, boost={hit['personal_boost']}"
+                      f"{', exploration' if hit.get('exploration') else ''})")
                 print(f"   why: {'; '.join(hit['why'])}")
         elif args.action == "remember":
-            print(json.dumps(brain.remember(args.text, kind=args.kind), ensure_ascii=False))
+            print(json.dumps(brain.remember(
+                args.text, kind=args.kind, source=args.fact_source,
+                valid_from=args.valid_from,
+                supersedes=args.supersedes or None), ensure_ascii=False))
         elif args.action == "feedback":
-            print(json.dumps(brain.learn(args.query, used=args.used,
-                                         rejected=args.rejected, outcome=args.outcome),
-                             ensure_ascii=False))
+            if not args.query and not args.trace_id:
+                print("feedback needs --query and/or --trace-id")
+                return 2
+            try:
+                result = brain.learn(args.query, used=args.used,
+                                     rejected=args.rejected, outcome=args.outcome,
+                                     trace_id=args.trace_id,
+                                     used_doc_ids=args.used_doc_id or None)
+            except ValueError as exc:
+                print(str(exc))
+                return 2
+            print(json.dumps(result, ensure_ascii=False))
         elif args.action == "profile":
             print(json.dumps(brain.profile(), ensure_ascii=False, indent=1))
         elif args.action == "forget":
-            print(json.dumps(brain.forget(args.target), ensure_ascii=False))
+            print(json.dumps(brain.forget(args.target, verify=args.verify,
+                                          source=args.revoke_source),
+                             ensure_ascii=False))
         elif args.action == "audit":
             print(json.dumps(brain.audit(), ensure_ascii=False, indent=1))
+        elif args.action == "graph-health":
+            print(json.dumps(brain.graph_health(), ensure_ascii=False, indent=1))
+        elif args.action == "merge-entities":
+            print(json.dumps(brain.merge_entities(), ensure_ascii=False, indent=1))
+        elif args.action == "unmerge":
+            try:
+                print(json.dumps(brain.unmerge(args.target),
+                                 ensure_ascii=False, indent=1))
+            except ValueError as exc:
+                print(str(exc))
+                return 2
         elif args.action == "doctor":
-            print(json.dumps(brain.health_check(), ensure_ascii=False, indent=1))
+            result = brain.health_check()
+            if args.e2e:
+                result["e2e"] = brain.doctor_e2e()
+            print(json.dumps(result, ensure_ascii=False, indent=1))
+            return 0 if result["ok"] and result.get("e2e", {}).get("ok", True) else 1
+        elif args.action in ("scan", "growth", "owner-model"):
+            report = (brain.scan() if args.action == "scan"
+                      else brain.growth(days=args.days) if args.action == "growth"
+                      else brain.owner_model())
+            if args.out:
+                Path(args.out).expanduser().write_text(
+                    report["markdown"], encoding="utf-8")
+                print(args.out)
+            elif args.json:
+                print(json.dumps({k: v for k, v in report.items()
+                                  if k != "markdown"},
+                                 ensure_ascii=False, indent=1))
+            else:
+                print(report["markdown"])
         elif args.action == "backup":
             print(brain.export_backup(args.out))
         elif args.action == "note":

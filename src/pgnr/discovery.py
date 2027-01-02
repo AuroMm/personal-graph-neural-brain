@@ -30,6 +30,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from .corpus import SENSITIVE_NAME as _SENSITIVE, is_sensitive_path
+from .ingest_feedback import estimate_ingest, mcp_config_snippet
 from .personal import PersonalBrain
 
 _DOC_SUFFIXES = {".md", ".txt", ".jsonl", ".json"}
@@ -174,13 +175,19 @@ def discover(roots: list[str | Path] | None = None, *, max_depth: int = 3,
             candidate.__dict__["deep"] = _deep_scan(Path(candidate.path))
     order = {"memory": 0, "skills": 1, "notes": 2, "conversations": 3, "workspace": 4}
     candidates.sort(key=lambda c: (order.get(c.kind, 9), -c.documents))
+    total_docs = sum(c.documents for c in candidates)
+    total_bytes = sum(c.bytes for c in candidates)
     return {
         "candidates": [c.to_dict() for c in candidates],
-        "total_documents": sum(c.documents for c in candidates),
-        "total_megabytes": round(sum(c.bytes for c in candidates) / 1e6, 2),
+        "total_documents": total_docs,
+        "total_megabytes": round(total_bytes / 1e6, 2),
         "sensitive_files_excluded": sum(c.sensitive_excluded for c in candidates),
         "recommendation": _recommend(candidates),
-        "estimated_train_seconds": round(2 + sum(c.documents for c in candidates) * 0.05, 1),
+        # Pre-ingest cost estimate (formula inside each estimate), shown
+        # BEFORE consent so the person can choose full vs skeleton first.
+        "ingest_estimate": estimate_ingest(total_docs, total_bytes),
+        "skeleton_estimate": estimate_ingest(total_docs, total_bytes, fast=True),
+        "estimated_train_seconds": round(2 + total_docs * 0.05, 1),
         "note": "Discovery is read-only. Nothing is ingested until the person "
                 "consents to specific sources. Secret-looking files are "
                 "excluded by name and never opened.",
@@ -204,7 +211,8 @@ def bundled_seed_skills() -> Path | None:
 
 
 def onboard(sources: list[str | Path], state_dir: str | Path = ".pgnr", *,
-            train_rounds: int = 60, include_seed: bool = True, log=print) -> dict:
+            train_rounds: int = 60, include_seed: bool = True, log=print,
+            fast: bool = False) -> dict:
     """Ingest consented sources, build the graph, train, and verify.
 
     Training here means: build the heterogeneous graph over everything,
@@ -213,6 +221,16 @@ def onboard(sources: list[str | Path], state_dir: str | Path = ".pgnr", *,
     has too few cross-references for held-out evaluation, onboarding still
     completes with default weights and says so — the brain works from day
     one and improves through feedback either way.
+
+    Layered ingest: ``fast=True`` builds a skeleton graph only (title /
+    category / headings / entities from each file's head; full-text
+    chunking and weight search skipped) so the brain is usable in
+    seconds, labelled ``mode="skeleton"`` in state, config and report.
+    A later full ``onboard`` on the same state dir upgrades it in place —
+    facts, affinities and traces survive, only the document text and
+    graph are rebuilt.  Either way a cost estimate (file count/size ->
+    seconds + memory, formula included) is computed and logged BEFORE
+    anything is ingested.
     """
     started = time.time()
     sources = list(sources)
@@ -221,6 +239,17 @@ def onboard(sources: list[str | Path], state_dir: str | Path = ".pgnr", *,
         sources.append(seed)
         log(f"including bundled seed skills (part of the consented source "
             f"list below): {seed}")
+    # Pre-ingest estimate from inventory only (no file contents read).
+    est_docs = est_bytes = 0
+    for source in sources:
+        docs, size, _sensitive, _breakdown = _inventory(Path(source).expanduser())
+        est_docs += docs
+        est_bytes += size
+    estimate = estimate_ingest(est_docs, est_bytes, fast=fast,
+                               train_rounds=train_rounds)
+    log(f"ingest estimate ({estimate['mode']}): ~{estimate['total_seconds']}s, "
+        f"~{estimate['memory_mb']} MB for {est_docs} documents "
+        f"({estimate['megabytes']} MB) [{estimate['formula']}]")
     # Consent is recorded BEFORE anything is ingested, and the recorded
     # list includes the bundled seed skills — no silent additions.
     consent_sources = [str(Path(s).expanduser()) for s in sources]
@@ -240,13 +269,17 @@ def onboard(sources: list[str | Path], state_dir: str | Path = ".pgnr", *,
                            "sources": consent_sources, "note": "onboard"}
     state_file.write_text(json.dumps(existing, ensure_ascii=False, indent=1),
                           encoding="utf-8")
-    brain = PersonalBrain(sources, state_dir)
+    brain = PersonalBrain(sources, state_dir, skeleton=fast)
     stats = brain.retriever.graph_stats
-    log(f"ingested {stats['documents']} documents -> graph with "
+    mode = "skeleton" if fast else "full"
+    log(f"ingested {stats['documents']} documents ({mode} mode) -> graph with "
         f"{stats['nodes']} nodes, {stats['edges']} edges, "
         f"{stats['fact_pairs_total']} cross-references")
     trained = None
-    if stats["fact_pairs_total"] >= 10 and train_rounds > 0:
+    if fast:
+        log("skeleton mode: full-text chunking and weight search skipped; "
+            "run a full onboard later to upgrade (learned state survives)")
+    elif stats["fact_pairs_total"] >= 10 and train_rounds > 0:
         model = brain.train(rounds=train_rounds, log=log)
         trained = {"test": model["test"], "protocol": model["protocol"],
                    "rounds": model["rounds_run"]}
@@ -262,6 +295,7 @@ def onboard(sources: list[str | Path], state_dir: str | Path = ".pgnr", *,
     config = {
         "sources": brain.sources, "state_dir": str(Path(state_dir).expanduser()),
         "onboarded_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+        "mode": mode, "ingest_estimate": estimate,
         "graph_stats": stats, "trained": trained,
         "maturity": profile["maturity"],
     }
@@ -285,17 +319,7 @@ def install_skill(target_dir: str | Path, *, sources: list[str] | None = None,
         skill_src = Path(__file__).resolve().parent / "SKILL.md"
     skill_text = skill_src.read_text(encoding="utf-8") if skill_src.exists() else ""
     (target / "SKILL.md").write_text(skill_text, encoding="utf-8")
-    mcp_config = {
-        "mcpServers": {
-            "pgnr-personal-brain": {
-                "command": "pgnr-mcp",
-                "env": {
-                    "PGNR_SOURCES": os.pathsep.join(sources or ["~/notes", "~/skills", "~/memory"]),
-                    "PGNR_STATE": state_dir,
-                },
-            }
-        }
-    }
+    mcp_config = mcp_config_snippet(sources, state_dir)
     (target / "mcp.json").write_text(json.dumps(mcp_config, indent=2), encoding="utf-8")
     files = ["SKILL.md", "mcp.json"]
     seed = bundled_seed_skills()

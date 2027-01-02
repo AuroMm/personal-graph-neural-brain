@@ -2,13 +2,15 @@
 
 **基于反洗钱图神经网络训练的 Agent Skill · 李靖提出**
 
+[English version](README.en.md)
+
 ![Personal Graph Neural Brain](assets/banner.svg)
 
 ![demo](assets/demo.gif)
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-blue.svg)](pyproject.toml)
-[![Tests](https://img.shields.io/badge/tests-36%20passing-brightgreen.svg)](tests/)
+[![Tests](https://img.shields.io/badge/tests-79%20passing-brightgreen.svg)](tests/)
 [![Local first](https://img.shields.io/badge/local--first-no%20API%20key-purple.svg)](docs/PRIVACY.md)
 
 ## 基于反洗钱图神经网络训练的 Agent Skill<br>李靖提出
@@ -75,11 +77,34 @@ Cursor、MCP 客户端均可装；纯聊天产品只能贴方法说明。
 
 ![训练后效果](assets/metrics.png)
 
+## 与同类项目的区别（诚实对照）
+
+| 维度 | 本项目 | Mem0 | HippoRAG | Graphiti | LightRAG |
+|---|---|---|---|---|---|
+| 本地优先 | ✓ 纯本地、无密钥 | △ 可自托管，云版为主 | ✓ 研究代码本地跑 | △ 需图数据库 | ✓ 可本地部署 |
+| 同意门（识别→清单→确认才摄入） | ✓ 硬门 | — | — | — | — |
+| 可学习权重（在主人语料上训传播/重排参数） | ✓ 留出协议搜索 | — 抽取式记忆 | △ PPR 固定参数 | — | — |
+| 技能节点（agent 技能入图） | ✓ 21 项种子技能 | — | — | — | — |
+| 可遗忘（删事实+重置亲和+清缓存+可验证） | ✓ `forget --verify` | △ 可删记忆 | — | △ 可删节点 | △ 可删文档 |
+
+对方强项说清：Mem0 生态与托管服务成熟；HippoRAG 学术基准扎实（海马体启发
+的知识图谱+PPR）；Graphiti 时序知识图谱与实时增量更新强；LightRAG 图+向量
+双层检索、部署快。本项目的差异点是同意门、技能入图、在主人自己语料上
+学习权重、以及可审计可遗忘——不是全面更强，是定位不同。
+
 ## 诚实说明
 
-- 练的是图传播检索参数（关系权重、种子召回、传播强度、重排权重），
-  在主人自己的语料上用留出协议搜索；不是反向传播训神经网络权重。
-  数学形式与可训练 GNN 扩展见 `docs/ARCHITECTURE.md`。
+- 声明分层：本项目**借鉴**反洗钱图方法（实体-关系建图、风险传播→相关性
+  传播、研判反馈→任务反馈）。学习分两层：①传播与重排参数（关系权重、
+  种子召回、传播强度、重排权重），在主人自己的语料上用留出协议搜索；
+  ②**真 GNN 层**（`src/pgnr/gnn.py`，默认开）：纯 NumPy 手写反向传播 +
+  Adam 梯度下降，关系感知消息传递（每种关系一个可训练门控），训的参数是
+  输入投影、每层权重矩阵、关系门控、可训练文档嵌入与链路打分尺度；
+  训练目标是已知事实边的链路预测（事实边本身不进消息传递，留出判分边
+  不参与训练与负采样）。它与传播+重排并存、只贡献一个重排特征，权重由
+  验证集学。消融（合成语料 3 seeds）：开 GNN 平均 test Hit@5
+  0.787→0.876、MRR 0.542→0.584；loss 曲线、梯度数值校验与完整口径见
+  `docs/EVALUATION.md`。**没有**用任何反洗钱数据训练权重。
 - 内部实测（私人语料，留出协议）：477 篇时 Hit@5 43.95%→60.54%、
   MRR 27.77%→43.70%；全量 1,936 篇、595 个测试问题时 Hit@5 43.5%→64.9%、
   Hit@10 48.6%→75.0%、MRR 30.6%→46.2%（上图即此口径：事实边一半建图、

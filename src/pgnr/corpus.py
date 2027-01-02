@@ -11,6 +11,8 @@ import re
 from dataclasses import dataclass
 from pathlib import Path
 
+from .trust import SEED_SKILL_LABEL, annotate_trust, source_kind_for_path
+
 _SECRET_PATTERNS = [
     re.compile(r"sk-[A-Za-z0-9_\-]{16,}"),
     re.compile(r"ghp_[A-Za-z0-9]{20,}"),
@@ -50,6 +52,12 @@ class Document:
     headings: tuple[str, ...]
     text: str
     mtime: float = 0.0
+    # Trust tier of the source (see trust.TRUST_LEVELS) discounted by the
+    # ingestion injection-risk scan; ``risk_flags`` names what tripped it.
+    trust: float = 0.8
+    source: str = "owner_file"
+    risk: float = 0.0
+    risk_flags: tuple[str, ...] = ()
 
     @property
     def query_text(self) -> str:
@@ -102,7 +110,17 @@ def load_markdown_corpus(root: str | Path, *, max_chars: int = 20_000) -> list[D
             rel = path.relative_to(root).as_posix()
             parts = rel.split("/")
             label = parts[0] if len(parts) > 1 else "root"
-            documents.append(Document(rel, label, title, headings, text))
+            source = source_kind_for_path([root.name, *parts], root.name)
+            if source == "seed_skill":
+                # Isolated namespace: seed skills teach method, they are
+                # not facts about the person (see trust.is_seed_skill).
+                label = SEED_SKILL_LABEL
+                rel = f"{SEED_SKILL_LABEL}/{rel}"
+            scan = annotate_trust(text, source)
+            documents.append(Document(
+                rel, label, title, headings, text,
+                trust=scan["trust"], source=source, risk=scan["risk"],
+                risk_flags=tuple(scan["risk_flags"])))
 
     if len(documents) < 4:
         raise ValueError(f"corpus too small: {len(documents)} documents (need at least 4)")
