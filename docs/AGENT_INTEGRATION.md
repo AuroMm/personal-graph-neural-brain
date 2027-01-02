@@ -18,7 +18,7 @@ inferred, cite doc_ids, feedback every time, forget on request, local only).
 ## 2. MCP tools
 
 ```bash
-PGNR_SOURCES=~/notes:~/skills:~/memory PGNR_STATE=~/.pgnr pgnr-mcp
+PGNR_SOURCES_JSON='["~/notes","~/skills","~/memory"]' PGNR_STATE=~/.pgnr pgnr-mcp
 ```
 
 Tools: `brain_context`, `brain_query`, `brain_remember`, `brain_feedback`,

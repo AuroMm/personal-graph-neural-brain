@@ -12,8 +12,17 @@
 [![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-blue.svg)](pyproject.toml)
 [![Tests](https://img.shields.io/badge/tests-149%20passing-brightgreen.svg)](tests/)
 [![Local first](https://img.shields.io/badge/local--first-no%20API%20key-purple.svg)](docs/PRIVACY.md)
+[![CI](https://github.com/AuroMm/personal-graph-neural-brain/actions/workflows/ci.yml/badge.svg)](https://github.com/AuroMm/personal-graph-neural-brain/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/AuroMm/personal-graph-neural-brain)](https://github.com/AuroMm/personal-graph-neural-brain/releases)
 
 Current version: **0.7.0** (`pyproject.toml` / `pgnr.__version__`).
+
+```bash
+pip install "git+https://github.com/AuroMm/personal-graph-neural-brain.git"
+pgnr discover --deep   # read-only discovery; ingest only after consent
+```
+
+Full-corpus held-out evaluation (1,936 documents, 595 test questions): **Hit@5 43.5% -> 64.9% · Hit@10 48.6% -> 75.0% · MRR 30.6% -> 46.2%**
 
 ## An agent skill based on AML graph-neural-network training<br>Originated by Li Jing (JING)
 
@@ -24,23 +33,18 @@ Current version: **0.7.0** (`pyproject.toml` / `pgnr.__version__`).
 > back. The same method, transferred to a personal agent: relevance replaces
 > risk propagation, task outcomes replace investigation feedback. > The method is applied to personal-agent memory and skill management.
 
-**In one line**: install it, and the agent first discovers its owner's
-memory, skills, notes and conversations read-only; with the owner's
-consent it ingests everything, deduplicates, builds a heterogeneous graph
-and trains a graph neural network (GNN) on the owner's own corpus; before
-each task it queries the graph for a cited context pack, after each task
-it feeds back what actually helped — the more it is used, the better it
-knows the person.
+**Overview**: PGNR discovers the owner's memory, skills, notes and
+conversations read-only; with consent it ingests, deduplicates and builds
+a heterogeneous graph, then trains a graph neural network (GNN) on the
+owner's own corpus. Before each task it retrieves a cited context pack;
+after each task, useful/misleading feedback updates the GNN parameters
+directly.
 
-Who it is for: people who have already accumulated memory, skills or notes
-for their agent and want the agent to actually use that accumulation,
-instead of starting from zero or keyword-searching every time.
-
-Who it is not for: chat-only products with no local file/tool access
-(they can only take the method description, see
-`docs/COMPATIBILITY.md`); anyone expecting it to replace the language
-model — it supplies "what is remembered, what to look at, what was
-learned"; reasoning stays with the host model.
+**Scope**: agent environments that have accumulated memory, skill or note
+files. **Limits**: chat-only products without local file/tool access can
+use the method description only (see `docs/COMPATIBILITY.md`); reasoning
+stays with the host model — PGNR provides the memory-retrieval,
+relational-inference and continual-learning layer.
 
 ## What it is, what it solves
 
@@ -401,6 +405,11 @@ pip install "git+https://github.com/AuroMm/personal-graph-neural-brain.git"
 uvx --from git+https://github.com/AuroMm/personal-graph-neural-brain.git pgnr discover --deep
 ```
 
+Or install offline from the release package: download
+`personal-graph-neural-retrieval-v0.7.0.zip` from
+[Releases](https://github.com/AuroMm/personal-graph-neural-brain/releases),
+unzip it, and run `pip install .` inside the directory.
+
 ### 2. Discover (read-only) → consent → ingest and train
 
 ```bash
@@ -605,7 +614,9 @@ Start here: [Discovery & onboarding](docs/DISCOVERY_AND_ONBOARDING.md) ·
 [API](docs/API_REFERENCE.md) · [FAQ & roadmap](docs/FAQ_AND_ROADMAP.md) ·
 [Origin](docs/ORIGIN_AND_RESULTS.md) ·
 [Performance](docs/PERFORMANCE.md) · [Cookbook](docs/COOKBOOK.md) ·
-[Troubleshooting](docs/TROUBLESHOOTING.md)
+[Troubleshooting](docs/TROUBLESHOOTING.md) ·
+[AML method transfer](docs/aml-to-personal-brain.md) ·
+[Agent integration](docs/AGENT_INTEGRATION.md)
 
 ## License
 

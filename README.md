@@ -12,8 +12,17 @@
 [![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-blue.svg)](pyproject.toml)
 [![Tests](https://img.shields.io/badge/tests-149%20passing-brightgreen.svg)](tests/)
 [![Local first](https://img.shields.io/badge/local--first-no%20API%20key-purple.svg)](docs/PRIVACY.md)
+[![CI](https://github.com/AuroMm/personal-graph-neural-brain/actions/workflows/ci.yml/badge.svg)](https://github.com/AuroMm/personal-graph-neural-brain/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/AuroMm/personal-graph-neural-brain)](https://github.com/AuroMm/personal-graph-neural-brain/releases)
 
 当前版本：**0.7.0**（`pyproject.toml` / `pgnr.__version__`）。
+
+```bash
+pip install "git+https://github.com/AuroMm/personal-graph-neural-brain.git"
+pgnr discover --deep   # 只读识别，确认清单后再摄入训练
+```
+
+全量语料留出验收（1,936 篇、595 个测试问题）：**Hit@5 43.5% → 64.9% · Hit@10 48.6% → 75.0% · MRR 30.6% → 46.2%**
 
 ## 基于反洗钱图神经网络训练的 Agent Skill<br>李靖提出
 
@@ -335,6 +344,11 @@ pip install "git+https://github.com/AuroMm/personal-graph-neural-brain.git"
 uvx --from git+https://github.com/AuroMm/personal-graph-neural-brain.git pgnr discover --deep
 ```
 
+或下载发布包离线安装：从
+[Releases](https://github.com/AuroMm/personal-graph-neural-brain/releases)
+下载 `personal-graph-neural-retrieval-v0.7.0.zip`，解压后在目录内执行
+`pip install .`。
+
 ### 2. 识别（只读）→ 同意 → 摄入训练
 
 ```bash
@@ -370,7 +384,7 @@ pgnr learn plan                  # 条件触发：该不该去 GitHub 学一轮
   `brain_query`、`brain_remember`、`brain_note`、`brain_feedback`、
   `brain_profile`、`brain_forget`）；`pgnr install --mcp-config`
   打印标准 `mcpServers` 片段，`--mcp-config-path <文件>` 合并写入
-  不覆盖其他 server。环境变量 `PGNR_SOURCES` / `PGNR_STATE`。
+  不覆盖其他 server。环境变量 `PGNR_SOURCES_JSON`（JSON 路径数组）/ `PGNR_STATE`。
 - **HTTP**：`pgnr serve`（默认 127.0.0.1:8765；
   `POST /context /query /remember /note /feedback /forget`，
   `GET /health /profile`）。非回环绑定必须设 `PGNR_TOKEN`，
@@ -507,7 +521,9 @@ GNN 层落地前的说法，现已同步更正。
 [API](docs/API_REFERENCE.md) · [FAQ 与路线图](docs/FAQ_AND_ROADMAP.md) ·
 [起源](docs/ORIGIN_AND_RESULTS.md) ·
 [性能](docs/PERFORMANCE.md) · [Cookbook](docs/COOKBOOK.md) ·
-[排障](docs/TROUBLESHOOTING.md)
+[排障](docs/TROUBLESHOOTING.md) ·
+[反洗钱方法迁移](docs/aml-to-personal-brain.md) ·
+[智能体接入](docs/AGENT_INTEGRATION.md)
 
 ## 许可证
 

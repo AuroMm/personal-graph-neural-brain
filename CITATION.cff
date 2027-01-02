@@ -1,19 +1,24 @@
 cff-version: 1.2.0
 message: "If you use this software, please cite it as below."
-title: "Personal Graph Neural Retrieval (PGNR)"
+title: "Personal Graph Neural Brain"
 version: 0.7.0
-date-released: 2027-01-01
+date-released: 2027-01-02
 license: MIT
+repository-code: "https://github.com/AuroMm/personal-graph-neural-brain"
 authors:
   - name: "Li Jing (JING)"
 abstract: >-
-  Graph-propagation retrieval over a personal Markdown knowledge base:
-  heterogeneous typed graph, seed-recall expansion, pseudo-relevance
-  feedback, personalised PageRank and APPNP-style propagation, and a learned
-  linear reranker evaluated under a held-out fact-edge protocol.
+  An agent skill based on anti-money-laundering graph-neural-network
+  training, originated by Li Jing (JING). The owner's memory, skills and
+  notes are built into a heterogeneous typed graph; a trainable GNN
+  (3-layer relation-gated message passing, multi-task training, feedback
+  fine-tuning) performs retrieval, relational inference and continual
+  learning. Local-first, consent-gated, auditable, forgettable.
 keywords:
   - graph neural network
+  - anti-money-laundering
+  - agent skill
+  - agent memory
   - retrieval
-  - knowledge base
-  - personalised pagerank
-  - appnp
+  - knowledge graph
+  - mcp

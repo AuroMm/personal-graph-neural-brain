@@ -1,44 +1,32 @@
-# Publishing checklist (GitHub + Kaggle)
+# Publishing (GitHub)
 
-## Before anything goes public
+Repository: https://github.com/AuroMm/personal-graph-neural-brain
+Current version: 0.7.0. Distribution is GitHub only — the package is not
+published to PyPI; install from the git URL or the release zip.
 
-- [ ] Replace the copyright holder in `LICENSE` and add author metadata in
-      `pyproject.toml` / `CITATION.cff`.
-- [ ] Run the privacy review in `docs/PRIVACY.md` (secrets scan, third-party
-      rights, other people's data, clean directory — no private git history).
-- [ ] `pip install -e .[dev] && pytest` passes.
-- [ ] Demo run completes and `REPORT.md` numbers match the README table
-      (rerun after any code or corpus change; do not hand-edit numbers).
+## Before a release
 
-## GitHub
+- [ ] Privacy review (`docs/PRIVACY.md`): secrets scan, no private corpus,
+      memory, notes or credentials in the tree.
+- [ ] Full test suite passes; README numbers match measured reports
+      (rerun after code/corpus changes; never hand-edit numbers).
+- [ ] Version consistent: `pyproject.toml`, `pgnr.__version__`, README
+      (CN/EN), `CITATION.cff`, `CHANGELOG.md`, `RELEASE_NOTES.md`.
+- [ ] `SKILL.md` root copy and `src/pgnr/SKILL.md` packaged copy in sync.
 
-```bash
-git init
-git add .
-git commit -m "Personal Graph Neural Retrieval v0.1.0"
-git branch -M main
-git remote add origin https://github.com/<you>/personal-graph-neural-retrieval.git
-git push -u origin main
-```
+## Release
 
-Suggested repository settings: description from `pyproject.toml`, topics
-`graph-neural-network`, `retrieval`, `knowledge-base`, `pagerank`, `rag`;
-enable Issues; add the demo report screenshot or table to the release notes.
-Tag the release: `git tag v0.1.0 && git push --tags`.
-
-## Kaggle
-
-Two artefacts work well:
-
-1. **Notebook** — upload `notebooks/kaggle_demo.ipynb`. It installs nothing
-   beyond Kaggle's preinstalled NumPy/SciPy/scikit-learn, builds a small
-   synthetic corpus inline, trains, and queries. Set the notebook to public
-   only after it runs end to end on Kaggle's environment.
-2. **Dataset** — zip `examples/corpus` plus `REPORT.md` from a demo run if
-   you want a downloadable companion. Do not upload a private corpus.
-
-Kaggle notebooks run offline by default in competitions but with internet
-available in normal notebooks; this demo needs no internet either way.
+1. Push text changes to `main`; binary assets (cover/metrics/diagrams)
+   are uploaded through the GitHub web UI.
+2. Create a new GitHub release `vX.Y.Z` targeting `main`: cover image
+   first (`assets/cover.png`), then the Chinese introduction, then the
+   English introduction; attach
+   `personal-graph-neural-retrieval-vX.Y.Z.zip`.
+3. Verify the release page renders and the README badges/numbers are
+   current. A new release (not an edit of an old one) is what appears in
+   the GitHub app activity feed.
+4. Social preview and About description live in repo Settings; the
+   README head image (`assets/banner.svg`) is separate from the cover.
 
 ## Versioning
 

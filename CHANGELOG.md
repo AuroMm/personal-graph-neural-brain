@@ -2,6 +2,18 @@
 
 ## 0.7.0 — 2027-01-02
 
+Trainable GNN as the sole core engine: 3-layer relation-gated message
+passing (hidden 128, hand-written backprop + AdamW), query-conditioned
+relation attention, multi-task training (focal link prediction, category,
+feedback), AML motif features, feedback fine-tuning with L2 anchor and
+rollback gate. BM25/vector are seed recall and cold-start fallback only;
+PPR/APPNP are propagation-initialisation/control signals. Three rounds of
+flagship-model review fixes (security, consent, trust/poisoning defence,
+Brain Radar patrol, bi-temporal edges, anti-cocoon exploration), detailed
+bilingual documentation, professional cover and release card.
+
+## 0.6.0 — 2027-01-02
+
 Blockwise similarity edges (no dense nd x nd matrix), temporal same-day
 edges, person nodes (@mentions / Capitalised Names), optional
 sentence-transformers embedding backend under the same held-out protocol,
@@ -12,7 +24,7 @@ sentence-transformers embedding backend under the same held-out protocol,
 Incremental tokenisation cache (rebuilds skip unchanged documents),
 cold-start interview (five questions, day-one understanding), optional
 HTTP bearer token, and the promotion kit: banner, badges, comparison
-table, PyPI publish workflow, launch copy.
+table, launch copy.
 
 ## 0.4.0 — 2027-01-02
 
